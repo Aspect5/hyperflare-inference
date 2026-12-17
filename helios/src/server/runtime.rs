@@ -51,6 +51,8 @@ pub struct Prompt {
     pub ignore_eos: bool,
     /// Optional namespace key isolating prefix-cache reuse between requests, as vLLM's `cache_salt`.
     pub cache_salt: Option<String>,
+    /// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`.
+    pub cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
@@ -801,6 +803,7 @@ impl Incoming {
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
+            cache_write_policy: self.prompt.cache_write_policy,
         }
     }
 
@@ -3732,7 +3735,9 @@ impl<'a> Worker<'a> {
                 requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
                 continue;
             }
-            bucket.push((i, None));
+            if requests[i].prompt.cache_write_policy != crate::cache::PrefixCacheWritePolicy::NoStore {
+                bucket.push((i, None));
+            }
         }
     }
 
@@ -7554,6 +7559,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -7643,6 +7649,7 @@ mod tests {
                 grammar: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             },
             derived_cache_salt: None,
             events,
@@ -7839,6 +7846,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -8542,6 +8550,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();

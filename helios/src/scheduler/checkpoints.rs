@@ -1130,7 +1130,9 @@ impl RequestScheduler {
         }
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0
+            || request.cache_write_policy == crate::cache::PrefixCacheWritePolicy::NoStore
+        {
             return (accounting, false, false);
         }
         let raw_anchor = request.checkpoint_anchor();
@@ -1393,7 +1395,9 @@ impl RequestScheduler {
         for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request).unwrap();
             let kind = step.lane_kind(row);
-            if !kind.is_prefill() {
+            if !kind.is_prefill()
+                || request.cache_write_policy == crate::cache::PrefixCacheWritePolicy::NoStore
+            {
                 continue;
             }
             let (accounting, unknown, budget) = self.checkpoint_selection(request);
@@ -1715,7 +1719,9 @@ impl RequestScheduler {
         handle: RequestHandle,
     ) -> Result<Option<SnapshotId>> {
         let request = self.request(handle)?;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0
+            || request.cache_write_policy == crate::cache::PrefixCacheWritePolicy::NoStore
+        {
             return Ok(None);
         }
         if request.deferred_prefill {

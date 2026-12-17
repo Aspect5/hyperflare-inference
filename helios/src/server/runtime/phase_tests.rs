@@ -237,6 +237,7 @@ impl Fixture {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
@@ -2840,6 +2841,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             prompt,
             message_boundaries: vec![],
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
@@ -4849,6 +4851,7 @@ fn exercise_text_preemption(
                 max_new_tokens: 1,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -6725,6 +6728,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     prompt_logprobs: false,
                     growable_output: true,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -7477,6 +7481,7 @@ fn unpinned_checkpoint(
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -7639,6 +7644,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -7813,6 +7819,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             prompt_logprobs: false,
             growable_output: true,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -8521,6 +8528,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let running = worker
         .active
@@ -11343,6 +11351,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     max_new_tokens: 1,
                     growable_output: false,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                     message_boundaries: vec![],
                     conditioning: vec![],
                     grammar_constrained: false,
@@ -15690,6 +15699,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let h_a = worker.scheduler.admit(spec_a).unwrap();
     let init = worker.scheduler.plan().unwrap();
@@ -15737,6 +15747,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
         migrated.borrow_mut().extend_from_slice(pairs);
@@ -15768,6 +15779,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let h_short = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -15795,6 +15807,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let h_concurrent = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -15859,6 +15872,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let init = worker.scheduler.plan().unwrap();
@@ -15902,6 +15916,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let init_b = worker.scheduler.plan().unwrap();
@@ -15971,6 +15986,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let mut restore_wait = RestoreWait::default();
     let mut row_latency = RowRestoreLatency::default();
@@ -19463,6 +19479,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let h1 = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -19518,6 +19535,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan_same = worker
         .scheduler
@@ -19569,4 +19587,81 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
+}
+
+#[test]
+fn cache_write_policy_controls_fanout_gpu_and_host_store_offload() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    // 1. NoStore requests arriving in the same batch are not elected as fan-out leaders
+    //    and store nothing in GPU or MemoryStore.
+    let fixture = Fixture::new();
+    let (tx, rx) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, rx);
+    worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+    let (mut ns1, _g1) = fixture.incoming(vec![11u32; 64], 2);
+    let (mut ns2, _g2) = fixture.incoming(vec![11u32; 64], 2);
+    ns1.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    ns2.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    worker.enqueue(vec![ns1, ns2]);
+    assert!(
+        worker
+            .pending
+            .iter()
+            .all(|req| req.fanout_leader.is_none() && req.blocked.is_none()),
+        "NoStore requests must not form a fan-out leader/follower group"
+    );
+    let _ = tx;
+
+    // 2. VramOnly requests fan out normally in GPU VRAM without offloading to MemoryStore,
+    //    then promote monotonically to MemoryStore when an unrestricted request matches.
+    let store_fixture = Fixture::new();
+    let (store_tx, store_rx) = mpsc::channel();
+    let mut store_worker = prompt_capture_worker(&store_fixture, store_rx);
+    store_worker.attach_store(Some(Box::new(two_prompt_store(
+        store_fixture.config.identity,
+    ))));
+    let (mut vram_in, _vram_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    vram_in.prompt.cache_write_policy = PrefixCacheWritePolicy::VramOnly;
+    let (mut vram_follow, _vram_follow_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    vram_follow.prompt.cache_write_policy = PrefixCacheWritePolicy::VramOnly;
+    store_worker.enqueue(vec![vram_in, vram_follow]);
+    assert!(store_worker.pending[0].fanout_leader.is_some());
+    assert!(store_worker.pending[1].is_group_follower());
+    let _ = store_tx;
+
+    assert_eq!(store_worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut store_worker, GraphKind::Init, 1, None);
+    advance(&mut store_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut store_worker, GraphKind::Snapshot, 3, None);
+    let _ = store_worker.service_store().unwrap();
+    let _ = store_worker.service_store().unwrap();
+
+    let mut history = crate::cache::PrefixHistory::new(store_fixture.config.identity);
+    history.append(&[19u32; 64], &[]).unwrap();
+    assert!(
+        store_worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&history, 0, 65)
+            .is_none(),
+        "VramOnly checkpoint must not offload to MemoryStore"
+    );
+
+    // An unrestricted request matching the same 64-token prompt promotes the checkpoint to offload.
+    let (default_in, _default_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    store_worker.enqueue(vec![default_in]);
+    assert_eq!(store_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(store_worker.service_store().unwrap());
+    assert!(store_worker.service_store().unwrap());
+    assert!(
+        store_worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&history, 0, 65)
+            .is_some_and(|hit| Some(hit.key) == history.key_at(64)),
+        "Unrestricted request reusing a VramOnly checkpoint must promote it to host offload"
+    );
 }

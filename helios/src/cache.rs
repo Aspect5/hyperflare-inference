@@ -73,6 +73,32 @@ const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 /// when a checkpoint is published before prefill graphs have been measured.
 pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
 
+/// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`
+/// request directives.
+///
+/// Ordered from least restrictive (`Default`) to most restrictive (`NoStore`)
+/// so combining directives selects the strictest policy via `Ord::max`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrefixCacheWritePolicy {
+    /// Publish GPU checkpoints and offer them to any attached host store.
+    #[default]
+    Default,
+    /// Publish GPU checkpoints in VRAM only; never offer or reoffer them to a
+    /// host store unless an unrestricted request later reuses the checkpoint.
+    VramOnly,
+    /// Do not publish new GPU checkpoints for this request; existing shared
+    /// prefixes remain readable.
+    NoStore,
+}
+
+impl PrefixCacheWritePolicy {
+    /// Whether checkpoints created by a request with this policy may be
+    /// offered to an attached host store.
+    pub fn allows_offload(self) -> bool {
+        matches!(self, Self::Default)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointCost {
     pub prefill_ns: u64,
@@ -99,6 +125,7 @@ pub struct Checkpoint {
     role: RetentionRole,
     preserve_boundary: bool,
     reused: bool,
+    allow_offload: bool,
     prefill_ns: u64,
     snapshot_backing_pages: usize,
     host_restore_ns: Option<u64>,
@@ -152,6 +179,14 @@ impl Checkpoint {
     }
     pub fn host_restore_ns(&self) -> Option<u64> {
         self.host_restore_ns
+    }
+    /// Whether this checkpoint may be offered to an attached host store.
+    pub fn allows_offload(&self) -> bool {
+        self.allow_offload
+    }
+    /// Whether another request has reused this checkpoint on GPU.
+    pub fn is_reused(&self) -> bool {
+        self.reused
     }
     #[cfg(test)]
     pub(crate) fn preserves_boundary(&self) -> bool {
@@ -482,6 +517,24 @@ impl PrefixCheckpointCache {
         }
     }
 
+    /// Monotonically enable host offload on `id` and any `vram-only` ancestors
+    /// along its chain, returning the newly promoted GPU-ready checkpoints in
+    /// root-to-leaf order so callers can offer them parent-before-child.
+    pub(crate) fn promote_offload_chain(&mut self, id: CheckpointId) -> Result<Vec<CheckpointId>> {
+        let chain = self.chain(id)?;
+        let mut promoted = Vec::new();
+        for node_id in chain {
+            let node = self.nodes.get_mut(&node_id).unwrap();
+            if !node.allow_offload {
+                node.allow_offload = true;
+                if node.ready {
+                    promoted.push(node_id);
+                }
+            }
+        }
+        Ok(promoted)
+    }
+
     fn mark_reused(&mut self, id: CheckpointId) {
         let node = self.nodes.get_mut(&id).unwrap();
         node.reused = true;
@@ -545,6 +598,28 @@ impl PrefixCheckpointCache {
         use_epoch: u64,
         record_existing_hit: bool,
         cost: CheckpointCost,
+    ) -> Result<PublishResult> {
+        self.publish_with_retention_cost_and_offload(
+            history,
+            proposal,
+            role,
+            use_epoch,
+            record_existing_hit,
+            cost,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_with_retention_cost_and_offload(
+        &mut self,
+        history: &PrefixHistory,
+        proposal: &Publication,
+        role: RetentionRole,
+        use_epoch: u64,
+        record_existing_hit: bool,
+        cost: CheckpointCost,
+        allow_offload: bool,
     ) -> Result<PublishResult> {
         self.history_matches(history)?;
         let prefix = history.key_at(proposal.consumed_tokens).ok_or(
@@ -610,6 +685,7 @@ impl PrefixCheckpointCache {
         if let Some(id) = self.prefixes.get(&prefix).copied() {
             let existing = self.nodes.get_mut(&id).unwrap();
             existing.role = existing.role.max(role);
+            existing.allow_offload |= allow_offload;
             existing.prefill_ns = existing.prefill_ns.max(cost.prefill_ns);
             if let Some(restore_ns) = cost.host_restore_ns {
                 existing.host_restore_ns = Some(
@@ -658,6 +734,7 @@ impl PrefixCheckpointCache {
             role,
             preserve_boundary: false,
             reused: inherited_reuse,
+            allow_offload,
             prefill_ns: cost.prefill_ns,
             snapshot_backing_pages: cost.snapshot_backing_pages,
             host_restore_ns: cost.host_restore_ns,

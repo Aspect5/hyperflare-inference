@@ -676,6 +676,22 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
   tracked items in [TODO.txt](TODO.txt)).
+- **Prefix-cache write control (`Cache-Control`).** Generation endpoints that
+  use the prefix-cache scheduler (`POST /v1/chat/completions`,
+  `POST /v1/completions`, `POST /v1/messages`, `POST /v1/responses`,
+  `GET /v1/responses` WebSocket upgrade, and `POST /v1/audio/speech`) honor two
+  case-insensitive RFC 9111 `Cache-Control` request directives (multiple header
+  values combine and the strictest directive wins; HTTP 400 on non-ASCII header
+  bytes; other directives including `no-cache` are ignored so proxy-injected
+  `no-cache` headers do not disable prefix-cache reads):
+  - `no-store`: skips interior and terminal checkpoint publication (and fan-out
+    leader election) while still allowing reads of existing shared prefixes,
+    avoiding VRAM eviction, host copy-out, and NVMe writes for one-shot batch
+    work.
+  - `vram-only`: publishes GPU checkpoints for fast VRAM reuse (including
+    multi-choice and intra-batch fan-out) without offering them to any attached
+    host store or pool; if an unrestricted request later reuses a `vram-only`
+    checkpoint, offload eligibility promotes monotonically upward.
 - **Prefix-cache namespace isolation (`cache_salt`).** Optional top-level
   `cache_salt` accepts a UTF-8 string across Chat, Completions, Messages, and
   Responses requests (HTTP 400 on non-string; `null` and `""` normalize to

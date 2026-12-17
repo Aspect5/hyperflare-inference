@@ -78,6 +78,7 @@ impl Fixture {
                                 accessed: node.accessed,
                                 role: node.role,
                                 preserve_boundary: node.preserve_boundary,
+                                allow_offload: node.allow_offload,
                                 reused: node.reused,
                                 prefill_ns: node.prefill_ns,
                                 snapshot_backing_pages: node.snapshot_backing_pages,
