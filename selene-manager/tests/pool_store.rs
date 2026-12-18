@@ -470,8 +470,20 @@ async fn a_claim_naming_the_arena_tier_is_served_from_disk_after_write_back_rele
     store_chain(&mut writer, 1, &[first]).await;
     let stale = reader.manager_candidate(1, first).await;
     assert_eq!(stale.tier, v2::Tier::Dram as i32);
-    // Fill the arena with other roots until the first record's arena copy is released.
+    // Recall `first` once so it promotes to NVMe eligibility before arena eviction.
+    let _ = read_claim(&mut reader, &stale, 99).await;
+    reader.barrier().await;
+    reader.copy_result(99, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        reader.claim_terminal(99).await.state,
+        v2::ClaimState::Copied as i32
+    );
+    reader.fence(99, v2::FenceOutcome::Drained).await;
+    let stale = reader.manager_candidate(1, first).await;
+    assert_eq!(stale.tier, v2::Tier::Dram as i32);
+    // Fill the arena with other promoted roots until the first record's arena copy is released.
     let mut next_put = 2;
+    let mut claim_id = 100u64;
     let mut tokens = first + 64;
     let mut current = stale.clone();
     for _ in 0..40 {
@@ -479,6 +491,16 @@ async fn a_claim_naming_the_arena_tier_is_served_from_disk_after_write_back_rele
             break;
         }
         store_chain(&mut writer, next_put, &[tokens]).await;
+        let filler = reader.manager_candidate(claim_id, tokens).await;
+        let _ = read_claim(&mut reader, &filler, claim_id).await;
+        reader.barrier().await;
+        reader.copy_result(claim_id, v2::CopyOutcome::CopyOk).await;
+        assert_eq!(
+            reader.claim_terminal(claim_id).await.state,
+            v2::ClaimState::Copied as i32
+        );
+        reader.fence(claim_id, v2::FenceOutcome::Drained).await;
+        claim_id += 1;
         next_put += 1;
         tokens += 64;
         current = reader.manager_candidate(next_put, first).await;
@@ -489,7 +511,7 @@ async fn a_claim_naming_the_arena_tier_is_served_from_disk_after_write_back_rele
         "write-back never released the arena copy"
     );
     // The requester still holds the lookup that named the arena tier.
-    let (windows, granted) = read_claim(&mut reader, &stale, 1).await;
+    let (windows, granted) = read_claim(&mut reader, &stale, claim_id).await;
     assert_eq!(granted.total_pages, 16);
     let got: Vec<u8> = windows
         .iter()
@@ -497,12 +519,12 @@ async fn a_claim_naming_the_arena_tier_is_served_from_disk_after_write_back_rele
         .collect();
     assert_eq!(vec![got], expected(&[first], 0, 0, true));
     reader.barrier().await;
-    reader.copy_result(1, v2::CopyOutcome::CopyOk).await;
+    reader.copy_result(claim_id, v2::CopyOutcome::CopyOk).await;
     assert_eq!(
-        reader.claim_terminal(1).await.state,
+        reader.claim_terminal(claim_id).await.state,
         v2::ClaimState::Copied as i32
     );
-    reader.fence(1, v2::FenceOutcome::Drained).await;
+    reader.fence(claim_id, v2::FenceOutcome::Drained).await;
     host.stop();
     host.base = std::env::temp_dir().join(format!("selene-unused4-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(base);
@@ -662,13 +684,22 @@ async fn the_nvme_limit_bounds_the_reservations_it_reports_however_many_puts_pas
     host.run();
     let mut pool = Pool::connect(&host.config.socket).await;
     let mut writer = open(&mut pool, "writer").await;
+    let mut reader = open(&mut pool, "reader").await;
     let (mut stored, mut refused) = (0, 0);
     for index in 0..40u64 {
+        let tokens = 1024 + 64 * index;
         match writer
-            .put_record(index + 1, key(1024 + 64 * index), None, Damage::default())
+            .put_record(index + 1, key(tokens), None, Damage::default())
             .await
         {
-            PutResult::Stored(_) => stored += 1,
+            PutResult::Stored(_) => {
+                stored += 1;
+                // Promote via a Get hit so records spill past the 256 KiB arena onto NVMe.
+                let cand = reader.manager_candidate(index + 1, tokens).await;
+                let _ = read_claim(&mut reader, &cand, index + 1).await;
+                reader.barrier().await;
+                reader.copy_result(index + 1, v2::CopyOutcome::CopyOk).await;
+            }
             PutResult::Refused(_) => refused += 1,
         }
         // The gauge follows the store's clock; the peak is kept at every admission.

@@ -221,13 +221,14 @@ async fn put_packed(
 async fn force_eviction(writer: &mut Session) {
     let mut descriptor = support::descriptor();
     descriptor.ranks[0].row_bytes = 4096;
-    // 128 pages (512 KiB) + 4 KiB row = 516 KiB, which rounds up to a 1 MiB arena extent.
-    let payload = vec![0x5Au8; 128 * 4096 + 4096];
+    // 255 pages + 4 KiB row split into 4 x 256 KiB windows (MAX_WINDOW_PAGES = 64),
+    // filling the entire 1 MiB arena and forcing prior promoted records to flush to NVMe.
+    let payload = vec![0x5Au8; 255 * 4096 + 4096];
     let outcome = support::put::put(
         writer,
         &descriptor,
         99,
-        key(8192),
+        key(16320),
         None,
         support::store_client::PutOptions {
             role: flare_selene::CaptureRole::Endpoint,
@@ -320,6 +321,9 @@ async fn canonical_packets_survive_shared_windows_tcp_drain_and_recovery() {
         4096,
     )
     .await;
+    // Promote key(128) via a DRAM recall so force_eviction flushes it to NVMe.
+    let mut reader = open(&mut pool, "reader", true).await;
+    read(&mut reader, 1, false).await;
     force_eviction(&mut writer).await;
     let mut rdma_ident = ident("rdma-reader", 4096);
     let rdma_profile = rdma_ident
@@ -346,8 +350,7 @@ async fn canonical_packets_survive_shared_windows_tcp_drain_and_recovery() {
         .await;
     assert_eq!(rdma_hit.candidates.len(), 1);
     drop(rdma);
-    let mut reader = open(&mut pool, "reader", true).await;
-    read(&mut reader, 1, false).await;
+    read(&mut reader, 2, false).await;
     let reply = legacy
         .lookup_request(v2::LookupRequest {
             lookup_id: 1,
@@ -426,6 +429,25 @@ async fn recovery_keeps_the_packed_directory_after_row_truncation() {
         4096,
     )
     .await;
+    // Promote key(192) (and its parent key(64)) via a Get hit so force_eviction
+    // flushes it to NVMe with its row intact.
+    let cand = writer.manager_candidate(1, 192).await;
+    let claim = writer.claim_for(1, &cand, 64, true);
+    writer.claim(claim).await;
+    let granted = writer.claim_granted(1).await;
+    let units = granted.records[0].packed.as_ref().unwrap().units.len();
+    let mut seen = 0;
+    while seen < units {
+        let w = writer.window_ready(1).await.window.unwrap();
+        seen += w.packed.as_ref().unwrap().units.len();
+        writer.released(1, w.index).await;
+    }
+    writer.copy_result(1, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        writer.claim_terminal(1).await.state,
+        v2::ClaimState::Copied as i32
+    );
+    writer.fence(1, v2::FenceOutcome::Drained).await;
     force_eviction(&mut writer).await;
     assert!(matches!(
         raw.put_record(2, key(256), Some(key(192)), Default::default())
@@ -477,7 +499,6 @@ async fn recovery_keeps_the_packed_directory_after_row_truncation() {
             (key(64), true),
             (key(192), false),
             (key(256), true),
-            (key(8192), true)
         ]
     );
 }

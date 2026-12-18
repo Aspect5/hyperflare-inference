@@ -863,7 +863,13 @@ async fn l0_18_restart_recovers_every_committed_record_without_a_descriptor() {
     let mut client = host.client().await;
     let mut expected = Vec::new();
     for tokens in [128, 256, 512] {
-        expected.push((key(tokens), client.store(key(tokens), None).await));
+        let payload = client.store(key(tokens), None).await;
+        // Recall each record so it promotes to NVMe instead of evicting as a zero-hit leaf.
+        assert_eq!(
+            client.fetch(&[key(tokens)], 0, (tokens / 64) as u32).await,
+            vec![payload.clone()]
+        );
+        expected.push((key(tokens), payload));
     }
     let mut other = descriptor();
     other.identity = [9; 32];
@@ -1506,8 +1512,9 @@ async fn l0_54_get_sources_survive_eviction_pressure() {
     let one = client.hold(&[key(64)], 0, 1).await;
     let two = client.hold(&[key(128)], 1, 1).await;
     assert!(!one.windows.is_empty() && !two.windows.is_empty());
+    // 4 pages + row (20 KiB -> 32 KiB buddy block) cannot fit beside the two leased 8 KiB extents.
     assert_eq!(
-        client.put(key(192), None, PutOptions::default()).await,
+        client.put(key(256), None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Budget as u8)
     );
     let streamed = client.store(key(512), None).await;
@@ -1580,10 +1587,10 @@ async fn l0_55_cancelled_get_lease_keeps_its_bytes() {
     // Cancelled; the window is neither released nor fenced.
     let terminal = client.drop_held(&held).await;
     assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
-    // Pressure: a 32 KiB root cannot fit beside the leased 16 KiB extent, so
-    // eviction must either skip the lease or corrupt the requester's window.
+    // Pressure: a 4-page + row root (20 KiB -> 32 KiB buddy block) cannot fit beside
+    // the leased 8 KiB extent, so eviction must skip the lease rather than corrupt it.
     assert_eq!(
-        client.put(key(128), None, PutOptions::default()).await,
+        client.put(key(256), None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Budget as u8)
     );
     let bytes = client.session.shm.as_ref().unwrap().read(&window);
@@ -1941,8 +1948,9 @@ async fn l0_63_a_paused_put_keeps_its_window_past_the_deadline() {
         .unwrap()
         .write(&window, &pattern);
     let mut other = host.client().await;
+    // 4 pages + row (20 KiB -> 32 KiB buddy block) cannot fit beside the stalled 16 KiB window.
     assert_eq!(
-        other.put(key(64), None, PutOptions::default()).await,
+        other.put(key(4 * 64), None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Budget as u8),
         "the stalled put's extent must stay leased"
     );

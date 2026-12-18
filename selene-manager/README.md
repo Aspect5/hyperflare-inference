@@ -93,14 +93,18 @@ Three independent budgets are shared across all scopes: `--memory` (DRAM arena),
 (copy windows and NVMe reads), and `--nvme` (durable record ceiling). Arena and staging are
 preallocated files under `/dev/shm/selene/<name>-<hash>` (32-hex BLAKE2b digest of the absolute
 `--socket` path), so `/dev/shm` must provide at least `--memory + --staging` (Docker's 64 MiB
-default is too small). Budgets cover record and window extents, not total process RSS.
+default is too small). Budgets cover payload and window extents in `/dev/shm`, not total process
+RSS; resident record metadata lives in per-record 4096-aligned heap buffers (`AlignedBuffer`)
+outside `--memory` accounting.
 
 - **Power-of-two rounding (`--memory` and `--staging`).** Both buddy allocators round each
   allocation up to a power of two, so usable capacity can sit materially below the mapping size.
-  Only puts enter `--memory`; NVMe restores stream through `--staging` without populating the
-  arena. `selene-manager/src/arena.rs` gates `MADV_HUGEPAGE` on non-blocking
-  Linux THP defragmentation. A record whose rounded extent exceeds `--memory`
-  streams directly to NVMe (or refuses `OVERSIZE` without `--root`).
+  Arena-resident records allocate one buddy-rounded payload chunk per window (with sub-4 MiB
+  chunks packed at the top of large arenas and `>= 4 MiB` chunks at the bottom). Only puts enter
+  `--memory`; NVMe restores stream through `--staging` without populating the arena.
+  `selene-manager/src/arena.rs` gates `MADV_HUGEPAGE` on non-blocking Linux THP
+  defragmentation. A record whose rounded chunk sum exceeds `--memory` streams directly to NVMe
+  (or refuses `OVERSIZE` without `--root`).
 - **GPU export staging floor.** A GPU export reserves staging for the entire export as one
   power-of-two block before pinning the source (`NO_WINDOWS` if unavailable); host-tier exports
   that do not fit stream with two `window_credits`. Size `--staging` for concurrent exports

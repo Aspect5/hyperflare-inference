@@ -125,6 +125,7 @@ pub(crate) struct Session {
 pub(crate) enum Owner {
     Claim { claim: u64, window: u32 },
     Export { export: u64, window: u32 },
+    Put { put: u64, window: u32 },
 }
 
 /// Why the engine stopped serving a session.
@@ -628,6 +629,7 @@ impl Engine {
         match owner {
             Owner::Claim { claim, window } => self.on_claim_job(claim, window, result),
             Owner::Export { export, window } => self.on_export_job(export, window, result),
+            Owner::Put { put, window } => self.on_put_job(put, window, result),
         }
     }
 
