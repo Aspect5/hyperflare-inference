@@ -77,7 +77,7 @@ pub(super) type EmbeddingGroup = (crate::engram::Index, Vec<usize>);
 
 pub(super) fn embedding_groups(
     cores: &[Core],
-    decode: impl Fn(usize, &Core) -> Result<crate::engram::Index>,
+    mut decode: impl FnMut(usize, &Core) -> Result<crate::engram::Index>,
 ) -> Result<Vec<EmbeddingGroup>> {
     let mut groups: Vec<EmbeddingGroup> = Vec::new();
     for (local, core) in cores.iter().enumerate() {
@@ -844,11 +844,19 @@ impl LoadCatalog {
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let engram = if let Some(catalog) = tables.as_ref() {
+            let mut prefetch = vec![None; table_count];
             embedding_groups(cores, |local, core| {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                super::engram::decode(catalog.clone(), files, std::slice::from_ref(core), rank, world)
+                super::engram::decode_rank(
+                    catalog.clone(),
+                    files,
+                    core,
+                    rank,
+                    world,
+                    &mut prefetch,
+                )
             })?
         } else {
             Vec::new()
