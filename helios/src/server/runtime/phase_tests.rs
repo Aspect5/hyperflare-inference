@@ -2290,6 +2290,60 @@ fn packed_sampling_seed_separates_prompts_and_repeats_across_slots() {
     }
 }
 
+#[test]
+fn packed_sampling_seed_for_text_is_independent_of_audio_outputs() {
+    let [text_only, with_audio] = [false, true].map(|audio| {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for last in [1, 2, 1] {
+            let (incoming, generation) = fixture.incoming(vec![0, last], 4);
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = packed_worker(&mut fixture, receiver);
+        if audio {
+            worker.audio_outputs.push(crate::model::AudioOutputVariant {
+                graph_name: "diffusion_audio".into(),
+                graph_index: 0,
+                buffer: "audio_out".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                max_samples_per_step: 64,
+                streaming: false,
+                default_variant: true,
+            });
+        }
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        [0, 1, 2].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed)
+    });
+    assert_ne!(with_audio[0], with_audio[1]);
+    assert_eq!(with_audio[0], with_audio[2]);
+    assert_eq!(with_audio, text_only);
+}
+
+#[test]
+fn packed_sampling_seed_distinguishes_conditioning_identity_and_position() {
+    let mut fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut generations = Vec::new();
+    for (position, id) in [(0, 1), (0, 2), (1, 1), (0, 1)] {
+        let (mut incoming, generation) = fixture.incoming(vec![0, 0], 4);
+        incoming.prompt.conditioning.push(ConditioningEvent {
+            position,
+            identity: [id; 32],
+        });
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        generations.push(generation);
+    }
+    let mut worker = packed_worker(&mut fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let keys = [0, 1, 2, 3].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed);
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+    assert_eq!(keys[0], keys[3]);
+}
+
 #[tokio::test]
 async fn packed_sampling_seed_preserves_choice_seeds_and_separates_continuations() {
     let (_response, incoming) = http_generation_request(

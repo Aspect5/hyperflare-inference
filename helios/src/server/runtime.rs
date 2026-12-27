@@ -5149,10 +5149,14 @@ impl<'a> Worker<'a> {
             }
             // A competing prompt's draft can determine whether this draw gets verified.
             // Separate the device streams without changing the request's choice seed.
-            if self.scheduler.gpu_confidence() && self.audio_outputs.is_empty() {
+            if self.scheduler.gpu_confidence() {
                 use std::hash::{Hash, Hasher};
                 let mut hash = twox_hash::XxHash3_64::with_seed(sampling.seed);
                 request_admission.prompt.hash(&mut hash);
+                for event in &incoming.prompt.conditioning {
+                    event.position.hash(&mut hash);
+                    event.identity.hash(&mut hash);
+                }
                 sampling.seed = hash.finish();
             }
             self.admissions[slot] = Some(request_admission);

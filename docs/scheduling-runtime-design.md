@@ -90,7 +90,9 @@ allocation requires adaptive selection.
   evaluates causal confidence, and admits the highest joint-probability
   frontier step within `P` (ties: shorter prefix, original slot) without
   altering cohort membership; frozen host prices rank cohorts, not the GPU
-  frontier.
+  frontier. On cores with GPU prefix allocation, admission mixes prompt tokens
+  and each conditioning event's position and identity into the device RNG key
+  to separate the random draws of prompts that share a request seed.
 
 Both paths price the complete physical program including unused rows and never
 split proposal/verification dispatches or retain proposals across rounds.
