@@ -2190,10 +2190,8 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     assert_eq!(metrics.draft_steps, 3);
 }
 
-#[test]
-fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
+fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
     use crate::model::contract::{GraphOperation, ValueSource};
-    let mut fixture = Fixture::new();
     fixture.config.speculative_widths = (1..=8).collect();
     let mut manifest = crate::model::testing::manifest(&fixture.config);
     let name = "Speculative-4-8";
@@ -2240,13 +2238,6 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     scheduler
         .enable_speculation(&(1..=8).collect::<Vec<_>>())
         .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let mut generations = Vec::new();
-    for token in 0..3 {
-        let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
-        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
-        generations.push(generation);
-    }
     let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
@@ -2261,6 +2252,84 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker
+}
+
+#[test]
+fn packed_sampling_seed_separates_prompts_and_repeats_across_slots() {
+    for packed in [false, true] {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for last in [1, 2, 1] {
+            let (incoming, generation) = fixture.incoming(vec![0, last], 4);
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = if packed {
+            packed_worker(&mut fixture, receiver)
+        } else {
+            fixture.worker(receiver)
+        };
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        planned(&mut worker, GraphKind::Init, 1);
+        let uploads = worker.inputs.as_ref().unwrap().uploads();
+        let keys: Vec<_> = uploads
+            .iter()
+            .filter(|upload| upload.buffer == "admission_seed_bits")
+            .flat_map(|upload| upload.bytes.chunks_exact(8))
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], keys[2]);
+        if packed {
+            assert_ne!(keys[0], keys[1]);
+        } else {
+            assert_eq!(keys, [0; 3]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn packed_sampling_seed_preserves_choice_seeds_and_separates_continuations() {
+    let (_response, incoming) = http_generation_request(
+        "/v1/completions",
+        serde_json::json!({"prompt": [[1], [2]], "n": 2, "seed": u64::MAX, "max_tokens": 4}),
+    )
+    .await;
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = packed_worker(&mut fixture, receiver);
+    worker.enqueue(incoming);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut keys = HashSet::new();
+    for (slot, seed) in [u64::MAX, 0, 1, 2].into_iter().enumerate() {
+        let prompt = &worker.active[slot].as_ref().unwrap().incoming.prompt;
+        assert_eq!(serde_json::json!(prompt.sampling)["seed"], seed);
+        let key = worker.admissions[slot].as_ref().unwrap().sampling.seed;
+        assert!(keys.insert(key));
+        assert_ne!(key, seed);
+    }
+    worker.park_with_tokens(0, vec![1, 3], 1, 3, false).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let resumed = worker.admissions[0].as_ref().unwrap();
+    assert!(keys.insert(resumed.sampling.seed));
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(active.carried.seed, Some(u64::MAX));
+    assert_eq!(active.incoming.prompt.sampling.seed, u64::MAX);
+}
+
+#[test]
+fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
+    let mut fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut generations = Vec::new();
+    for token in 0..3 {
+        let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        generations.push(generation);
+    }
+    let mut worker = packed_worker(&mut fixture, receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let mut sequence = 0;
     let step = loop {
@@ -2302,7 +2371,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     worker
         .complete(GraphKind::Speculative, frame)
         .unwrap();
-    let metrics = fixture.metrics.snapshot(true);
+    let metrics = worker.metrics.snapshot(true);
     assert_eq!(
         (metrics.verification_drafts, metrics.verification_rounds),
         (6, 3)

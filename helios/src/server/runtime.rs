@@ -5072,7 +5072,7 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .and_then(|parked| parked.carried.prompt_tokens)
                 .unwrap_or(incoming.prompt.tokens.len());
-            let request_admission = match crate::model::Admission::from_continuation_with_mask(
+            let mut request_admission = match crate::model::Admission::from_continuation_with_mask(
                 self.config,
                 handle,
                 &incoming.prompt,
@@ -5143,6 +5143,18 @@ impl<'a> Worker<'a> {
                     }
                 }
             };
+            let sampling = &mut request_admission.sampling;
+            if let Some(seed) = parked.carried.seed {
+                sampling.seed = continuation_seed(seed, parked.carried.generated_tokens);
+            }
+            // A competing prompt's draft can determine whether this draw gets verified.
+            // Separate the device streams without changing the request's choice seed.
+            if self.scheduler.gpu_confidence() && self.audio_outputs.is_empty() {
+                use std::hash::{Hash, Hasher};
+                let mut hash = twox_hash::XxHash3_64::with_seed(sampling.seed);
+                request_admission.prompt.hash(&mut hash);
+                sampling.seed = hash.finish();
+            }
             self.admissions[slot] = Some(request_admission);
             if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
                 self.admissions[slot] = None;
@@ -6473,9 +6485,7 @@ impl<'a> Worker<'a> {
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
-        let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
-        incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
         // A KV-page preemption marks the parked request in the swapped subset.
         let parked = Parked {
             parked: Some(self.metrics.park_request(preempted)),
@@ -6489,7 +6499,7 @@ impl<'a> Worker<'a> {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
-                seed: Some(seed),
+                seed: Some(incoming.prompt.sampling.seed),
                 last_output_ns,
             },
         };
