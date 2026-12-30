@@ -7,6 +7,7 @@
 //! Persistent, stale graph duration priors for authenticated single-device and
 //! in-process multi-GPU (local TP) cores.
 
+use super::super::{GraphCostCacheLocation, TransferPoolScope};
 use crate::{
     execution::ExecutionManifest,
     model::ModelConfig,
@@ -23,7 +24,7 @@ use std::{
 };
 
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,7 @@ struct Scope {
     max_active: usize,
     prefill_chunk_size: usize,
     embedding_table_storage: Option<String>,
+    transfer_pools: Vec<TransferPoolScope>,
     graphs: Vec<String>,
 }
 
@@ -93,8 +95,7 @@ fn executable_digest() -> CacheResult<[u8; 32]> {
 
 impl Cache {
     pub(super) fn new(
-        root: PathBuf,
-        core: [u8; 32],
+        location: GraphCostCacheLocation,
         rank_devices: &[i32],
         model: &ModelConfig,
         manifest: &ExecutionManifest,
@@ -125,7 +126,7 @@ impl Cache {
             .collect();
         graphs.sort_unstable();
         let scope = Scope {
-            core,
+            core: location.core,
             gpus,
             executable: executable_digest()?,
             cuda_driver: crate::cuda::driver_version()?,
@@ -139,11 +140,14 @@ impl Cache {
                 .engram
                 .as_ref()
                 .map(|binding| binding.storage_scope().to_owned()),
+            transfer_pools: location.transfer_pools,
             graphs,
         };
         // A runtime upgrade replaces the incompatible record instead of
         // accumulating one file per executable.
-        let path = root.join(topology_filename(&core, &scope.gpus));
+        let path = location
+            .root
+            .join(topology_filename(&scope.core, &scope.gpus));
         Ok(Self { path, scope })
     }
 
@@ -262,6 +266,7 @@ mod tests {
                 max_active: 8,
                 prefill_chunk_size: 4096,
                 embedding_table_storage: None,
+                transfer_pools: Vec::new(),
                 graphs: vec!["Decode:1".into()],
             },
         };
@@ -351,6 +356,56 @@ mod tests {
         assert!(cache.read_records().is_err());
         fs::write(&cache.path, vec![0; MAX_BYTES as usize + 1]).unwrap();
         assert!(cache.read_records().is_err());
+    }
+
+    #[test]
+    fn transfer_pool_capacities_must_match_per_rank_and_channel() {
+        let (_directory, mut cache) = fixture();
+        let costs = vec![cost("Decode:1", 100)];
+        let pool = |rank, channel: &str, device_bytes, host_bytes| TransferPoolScope {
+            rank,
+            channel: channel.to_owned(),
+            device_bytes,
+            host_bytes,
+        };
+        cache.scope.transfer_pools = vec![
+            pool(0, "weights", 8192, 4096),
+            pool(0, "data", 4096, 0),
+            pool(1, "weights", 4096, 8192),
+        ];
+        assert_eq!(cache.write_records(&costs).unwrap(), 1);
+        assert_eq!(cache.read_records().unwrap(), Some(costs.clone()));
+
+        // A change to one channel or its rank can affect which
+        // transfers can hit a pool, even when GPU topology and graphs match.
+        for (index, changed) in [
+            (0, pool(0, "weights", 4096, 4096)),
+            (0, pool(0, "weights", 8192, 0)),
+            (1, pool(0, "other", 4096, 0)),
+            (2, pool(2, "weights", 4096, 8192)),
+        ] {
+            let original = std::mem::replace(&mut cache.scope.transfer_pools[index], changed);
+            assert_eq!(cache.read_records().unwrap(), None);
+            cache.scope.transfer_pools[index] = original;
+        }
+        assert_eq!(cache.read_records().unwrap(), Some(costs));
+        cache.scope.transfer_pools.clear();
+        assert_eq!(cache.read_records().unwrap(), None);
+    }
+
+    #[test]
+    fn records_without_transfer_pool_scope_are_cold_misses() {
+        let (_directory, cache) = fixture();
+        cache.write_records(&[cost("Decode:1", 100)]).unwrap();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache.path).unwrap()).unwrap();
+        stored["schema"] = 4.into();
+        stored["scope"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transfer_pools");
+        fs::write(&cache.path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert_eq!(cache.read_records().unwrap(), None);
     }
 
     #[test]

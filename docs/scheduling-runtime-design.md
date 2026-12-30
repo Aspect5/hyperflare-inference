@@ -887,9 +887,12 @@ prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`
 persist their retained zero-context near-full baseline `last_measured_full_nanos`,
 or `0` when none exists, rather than an extrapolated partial-fill prediction) under
 `~/.cache/flare/scheduler-costs`, scoped by core digest, GPU topology, executable,
-driver, resolved embedding-table storage, and graph catalog (disable explicitly via
-`--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
-the scheduler avoids cold-start mispredictions.
+driver, resolved embedding-table storage, per-rank transfer pools and graph catalog.
+Each `AsyncTransfer` channel contributes its name and the host and device bytes
+allocated at load time. Changing either capacity can change how often a graph
+waits on transfers. Helios restores matching records as stale priors and
+starts cold on a mismatch. `--no-scheduler-cost-cache` disables both reads
+and writes.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the
