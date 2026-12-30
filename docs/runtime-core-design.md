@@ -195,9 +195,10 @@ unbuffered overlapped I/O) to bypass the page cache; unaligned ranges use
 aligned scratch reads, and direct-I/O errors fail the export.
 
 Publication verifies source bytes and cached objects before reuse. Each rank
-pins one file per distinct path used by external extent directories, segments
-and strided initializers. Up to eight workers hash those files, starting with
-the largest. After the workers join, rank assembly takes cache leases and
+pins one file per distinct native path string used by external extent
+directories, segments and strided initializers. Each spelling must open
+successfully. Up to eight workers hash those files, starting with the
+largest. After the workers join, rank assembly takes cache leases and
 stores atom blobs in first-use order. Segment indices and initializer ranges
 follow the original declarations.
 

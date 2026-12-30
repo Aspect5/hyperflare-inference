@@ -13,6 +13,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Write},
     path::Path,
@@ -1207,7 +1208,7 @@ fn resolve_extent_files(
     rank: &RankOutput,
     cache: Option<&helios_core::core::cache::Root>,
     leases: &mut LeaseMap,
-) -> Result<HashMap<PathBuf, ExtentSource>> {
+) -> Result<HashMap<OsString, ExtentSource>> {
     use super::RankSourcePath;
     use helios_core::core::export as payload_export;
 
@@ -1220,7 +1221,10 @@ fn resolve_extent_files(
             | RankSourcePath::ExternalExtentSegment { path, .. }
             | RankSourcePath::StridedInitializer { path, .. } => path,
         };
-        if seen.insert(path.clone()) {
+        // Path equality ignores a trailing slash or dot. Opening a file with
+        // either suffix requires a directory, so compare exact native strings.
+        let key = path.as_os_str();
+        if seen.insert(key.to_owned()) {
             let nbytes = fs::metadata(path)?.len();
             if nbytes == 0 {
                 return Err(invalid(format!(
@@ -1228,7 +1232,7 @@ fn resolve_extent_files(
                     path.display()
                 )));
             }
-            files.push((path.clone(), payload_export::pin_file(path, nbytes)?));
+            files.push((key.to_owned(), payload_export::pin_file(path, nbytes)?));
         }
         Ok(())
     })?;
@@ -2766,7 +2770,7 @@ fn rank_plan_with_atoms(
     let extents = resolve_extent_files(rank, cache, leases)?;
     let resolve_extent_file = |path: &Path| -> Result<_> {
         let (id, source) = extents
-            .get(path)
+            .get(path.as_os_str())
             .ok_or_else(|| invalid(format!("missing extent source {}", path.display())))?;
         Ok((*id, source.len(), source.clone()))
     };
@@ -8047,6 +8051,46 @@ mod payload_export_tests {
         let signer = publisher();
         publish_payload(&output, &[rank], vec![], None, &signer, None, false, "directory")?;
         verify_published(&Metadata::open(&output)?, &signer)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extent_file_with_a_trailing_directory_component_blocks_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut rank = staged_rank(root.path());
+        let segment = root.path().join("expert.seg");
+        let directory = root.path().join("experts.dir");
+        fs::write(&segment, [7])?;
+        let mut entry = [0u8; 24];
+        entry[16..].copy_from_slice(&1u64.to_le_bytes());
+        fs::write(&directory, entry)?;
+        for (channel, path) in [("first", segment.clone()), ("second", segment.join("."))] {
+            rank.external_extents
+                .push(super::super::ExternalExtentInput {
+                    channel: channel.into(),
+                    directory: directory.clone(),
+                    segments: vec![path],
+                    segment_names: vec![],
+                });
+        }
+        let output = root.path().join("published");
+        let error = publish_payload(
+            &output,
+            &[rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert!(!output.exists());
+        Ok(())
     }
 
     #[test]
