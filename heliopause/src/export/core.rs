@@ -2790,7 +2790,7 @@ fn rank_plan_with_atoms(
             payloads.push(payload_export::PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative: dir_relative,
-                source: dir_source.into(),
+                source: dir_source,
                 id: dir_id,
                 tensor: None,
             });
@@ -2811,7 +2811,7 @@ fn rank_plan_with_atoms(
                 payloads.push(payload_export::PublishPayload {
                     role: pwire::PayloadRole::Weights,
                     relative: seg_relative,
-                    source: seg_source.into(),
+                    source: seg_source,
                     id: seg_id,
                     tensor: None,
                 });
