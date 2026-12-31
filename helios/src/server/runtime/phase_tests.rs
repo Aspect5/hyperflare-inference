@@ -2484,6 +2484,15 @@ fn mixed_speculative_aliases_clip_partial_lanes_and_skip_terminal_noops() {
 }
 
 fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
+    packed_worker_declaring(fixture, receiver, |_| ())
+}
+
+/// `declare` changes the config that admission reads, after the graph inputs are laid out.
+fn packed_worker_declaring(
+    fixture: &mut Fixture,
+    receiver: mpsc::Receiver<WorkerMessage>,
+    declare: impl FnOnce(&mut ModelConfig),
+) -> Worker<'_> {
     use crate::model::contract::{GraphOperation, ValueSource};
     fixture.config.speculative_widths = (1..=8).collect();
     let mut manifest = crate::model::testing::manifest(&fixture.config);
@@ -2506,6 +2515,8 @@ fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>)
             input.source = ValueSource::SpeculativePrefixLimit;
         }
     }
+    let inputs = crate::model::Inputs::new(&fixture.config, &manifest).unwrap();
+    declare(&mut fixture.config);
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
         fixture.config.limits,
@@ -2544,7 +2555,7 @@ fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>)
         Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
-    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker.inputs = Some(inputs);
     worker
 }
 
@@ -2637,6 +2648,72 @@ fn packed_sampling_seed_distinguishes_conditioning_identity_and_position() {
     assert_ne!(keys[0], keys[1]);
     assert_ne!(keys[0], keys[2]);
     assert_eq!(keys[0], keys[3]);
+}
+
+#[test]
+fn packed_sampling_seed_distinguishes_core_parameters_and_speech_inputs() {
+    fn audio(sample: f32) -> crate::model::PreparedAudioInput {
+        crate::model::PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            planar: vec![sample; 4],
+            samples_per_channel: 4,
+        }
+    }
+    fn keys(edit: impl Fn(&mut Prompt, usize)) -> [u64; 4] {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for slot in 0..4 {
+            let (mut incoming, generation) = fixture.incoming(vec![0, 0], 4);
+            incoming.prompt.core_parameters.insert("gain".into(), 0.0);
+            edit(&mut incoming.prompt, slot);
+            incoming.derived_cache_salt = incoming.prompt.derive_cache_salt();
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = packed_worker_declaring(&mut fixture, receiver, |config| {
+            enable_core_parameter(config);
+            config.contract.audio_input = crate::model::contract::AudioInputCapabilities {
+                max_samples: 16,
+                sample_rate: 24_000,
+                channels: 1,
+                feature_slots: 4,
+                supports_ref_text: false,
+            };
+            config.contract.frontend.speech =
+                Some(crate::model::contract::SpeechFrontendContract {
+                    languages: vec!["English".into(), "French".into()],
+                    default_language: "English".into(),
+                    ..Default::default()
+                });
+        });
+        worker.scheduler.set_audio_input_slots(4);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        [0, 1, 2, 3].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed)
+    }
+    let parameters = keys(|prompt, slot| {
+        prompt
+            .core_parameters
+            .insert("gain".into(), [0.0, 0.5, 1.0, 0.0][slot]);
+    });
+    let languages = keys(|prompt, slot| {
+        prompt.data.language_index = [None, Some(0), Some(1), None][slot];
+    });
+    let voices = keys(|prompt, slot| {
+        prompt.data.audio_reference = [Some(0.0), Some(0.5), None, Some(0.0)][slot].map(audio);
+    });
+    for keys in [parameters, languages, voices] {
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[1], keys[2]);
+        assert_eq!(keys[0], keys[3]);
+    }
+    // A text caller's cache salt only isolates the prefix cache.
+    let salts = keys(|prompt, slot| {
+        prompt.cache_salt = [None, Some("a"), Some("b"), None][slot].map(Into::into);
+    });
+    assert_eq!(salts, [salts[0]; 4]);
 }
 
 #[tokio::test]

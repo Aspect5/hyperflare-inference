@@ -7499,10 +7499,27 @@ impl<'a> Worker<'a> {
                 use std::hash::{Hash, Hasher};
                 let mut hash = twox_hash::XxHash3_64::with_seed(sampling.seed);
                 request_admission.prompt.hash(&mut hash);
+                incoming.prompt.conditioning.len().hash(&mut hash);
                 for event in &incoming.prompt.conditioning {
                     event.position.hash(&mut hash);
                     event.identity.hash(&mut hash);
                 }
+                incoming.prompt.core_parameters.len().hash(&mut hash);
+                for (name, value) in &incoming.prompt.core_parameters {
+                    name.hash(&mut hash);
+                    crate::model::contract::canonical_core_parameter(*value)
+                        .to_bits()
+                        .hash(&mut hash);
+                }
+                incoming.prompt.data.language_index.hash(&mut hash);
+                // Enqueue already digested the reference audio, so don't rescan its samples here.
+                incoming
+                    .prompt
+                    .data
+                    .audio_reference
+                    .as_ref()
+                    .map(|_| incoming.effective_cache_salt())
+                    .hash(&mut hash);
                 sampling.seed = hash.finish();
             }
             self.admissions[slot] = Some(request_admission);
