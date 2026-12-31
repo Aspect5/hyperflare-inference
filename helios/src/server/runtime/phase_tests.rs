@@ -2703,7 +2703,12 @@ fn packed_sampling_seed_distinguishes_core_parameters_and_speech_inputs() {
     let voices = keys(|prompt, slot| {
         prompt.data.audio_reference = [Some(0.0), Some(0.5), None, Some(0.0)][slot].map(audio);
     });
-    for keys in [parameters, languages, voices] {
+    // With reference audio, the caller's cache salt is part of the key.
+    let salted_voices = keys(|prompt, slot| {
+        prompt.data.audio_reference = Some(audio(0.5));
+        prompt.cache_salt = [None, Some("a"), Some("b"), None][slot].map(Into::into);
+    });
+    for keys in [parameters, languages, voices, salted_voices] {
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
         assert_ne!(keys[1], keys[2]);

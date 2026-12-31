@@ -165,26 +165,29 @@ const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
 pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
 
+/// Hashes the conditioning events and core parameters that go with a prompt's tokens.
+fn hash_prompt_inputs(prompt: &Prompt, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    prompt.conditioning.len().hash(hasher);
+    for event in &prompt.conditioning {
+        event.position.hash(hasher);
+        event.identity.hash(hasher);
+    }
+    prompt.core_parameters.len().hash(hasher);
+    for (name, value) in &prompt.core_parameters {
+        name.hash(hasher);
+        crate::model::contract::canonical_core_parameter(*value)
+            .to_bits()
+            .hash(hasher);
+    }
+}
+
 fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
     let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.tokens.hash(&mut hasher);
-    prompt.conditioning.len().hash(&mut hasher);
-    for event in &prompt.conditioning {
-        event.position.hash(&mut hasher);
-        event.identity.hash(&mut hasher);
-    }
-    prompt.core_parameters.len().hash(&mut hasher);
-    for (name, value) in &prompt.core_parameters {
-        name.hash(&mut hasher);
-        let bits = if *value == 0.0 {
-            0.0f32.to_bits()
-        } else {
-            value.to_bits()
-        };
-        bits.hash(&mut hasher);
-    }
+    hash_prompt_inputs(prompt, &mut hasher);
     incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
 }
@@ -7499,18 +7502,7 @@ impl<'a> Worker<'a> {
                 use std::hash::{Hash, Hasher};
                 let mut hash = twox_hash::XxHash3_64::with_seed(sampling.seed);
                 request_admission.prompt.hash(&mut hash);
-                incoming.prompt.conditioning.len().hash(&mut hash);
-                for event in &incoming.prompt.conditioning {
-                    event.position.hash(&mut hash);
-                    event.identity.hash(&mut hash);
-                }
-                incoming.prompt.core_parameters.len().hash(&mut hash);
-                for (name, value) in &incoming.prompt.core_parameters {
-                    name.hash(&mut hash);
-                    crate::model::contract::canonical_core_parameter(*value)
-                        .to_bits()
-                        .hash(&mut hash);
-                }
+                hash_prompt_inputs(&incoming.prompt, &mut hash);
                 incoming.prompt.data.language_index.hash(&mut hash);
                 // Enqueue already digested the reference audio, so don't rescan its samples here.
                 incoming
