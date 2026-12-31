@@ -10,7 +10,12 @@ import multiprocessing
 import os
 from pathlib import Path
 import pickle
+import sys
 from tempfile import TemporaryDirectory
+import time
+
+_REPLICA_JOIN_TIMEOUT_SECONDS = 60.0
+_REPLICA_TERMINATE_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -29,14 +34,23 @@ class TuningComplete(BaseException):
     """A preparation-only replica finished tuning and may release its model."""
 
 
+def _cross_replica_diverted(peers):
+    """True when cross-replica peers authorize cache/tuning or raise a finish error on this poll."""
+    return (
+        all(item[3] is not None for item in peers)
+        or all(item[4] for item in peers)
+        or (any(item[0] for item in peers) and any(item[3] is not None or item[4] for item in peers))
+    )
+
+
 def authorization(states, *, replica, rank, tensor_parallel, ranks, share_across_ranks=False):
-    """Release replica-local collectives and local candidate exchanges across replicas or all ranks."""
+    """Release replica-local subgroup collectives and local candidate exchanges across replicas or all ranks."""
+    from .collectives import _authorize_collective_subgroup, _tuning_results
+
     peers = states if share_across_ranks else states[rank::tensor_parallel]
     if all(item[3] is not None for item in peers):
         return {"cache": tuple(item[3] for item in peers)}
     if all(item[4] for item in peers):
-        from .collectives import _tuning_results
-
         keys = [sorted(value.key for value in item[4]) for item in peers]
         if any(value != keys[0] for value in keys[1:]):
             raise RuntimeError(
@@ -52,22 +66,53 @@ def authorization(states, *, replica, rank, tensor_parallel, ranks, share_across
             if share_across_ranks
             else "a tuning replica finished before its corresponding rank"
         )
+    group_ranks = tuple(ranks)
     local = states[replica * tensor_parallel:(replica + 1) * tensor_parallel]
-    if all(item[5] is not None for item in local):
-        if any(item[5].ranks != tuple(ranks) for item in local):
-            raise ValueError("collective tuning must span its serving TP group")
-        return {"collective_tuning": tuple(item[5] for item in local)}
-    ready = [item[1] for item in local]
-    if all(ready):
-        if any(item != ready[0] for item in ready[1:]):
-            raise RuntimeError("collective declarations differ within a tuning replica")
-        key, members = ready[0][0]
-        if tuple(members) != tuple(ranks):
-            raise ValueError("a tuning replica collective must span its serving TP group")
-        return {"collective_key": key}
-    if any(item[0] for item in local) and (any(ready) or any(item[5] is not None for item in local)):
-        raise RuntimeError("a tuning rank finished before its replica's collective")
-    return {"collective_key": None}
+    diverted_ranks = ()
+    if not share_across_ranks:
+        # Ranks taking cross-replica cache/tuning on this poll cannot simultaneously enter
+        # replica-local subgroup collectives or collective-tuning exchanges.
+        diverted_ranks = tuple(
+            group_ranks[idx]
+            for idx in range(tensor_parallel)
+            if _cross_replica_diverted(states[idx::tensor_parallel])
+        )
+    return _authorize_collective_subgroup(
+        local,
+        group_ranks,
+        group_ranks[rank],
+        diverted_ranks=diverted_ranks,
+        finish_error="a tuning rank finished before its replica's collective",
+        conflict_error="collective declarations differ within a tuning replica",
+    )
+
+
+def _any_replica_can_advance(states, *, replicas, tensor_parallel, ranks, share_across_ranks=False):
+    """True when at least one process across all replicas can advance without deadlocking."""
+    from .collectives import _blocked_operation, _plan_subgroup_authorizations
+
+    group_ranks = tuple(ranks)
+    if share_across_ranks:
+        if _cross_replica_diverted(states):
+            return True
+    else:
+        for rank in range(tensor_parallel):
+            if _cross_replica_diverted(states[rank::tensor_parallel]):
+                return True
+    for replica in range(replicas):
+        local = states[replica * tensor_parallel:(replica + 1) * tensor_parallel]
+        if any(not state[0] and _blocked_operation(state, group_ranks)[0] is None for state in local):
+            return True
+        if any(
+            _plan_subgroup_authorizations(
+                local,
+                group_ranks,
+                operations=(5, 1),
+                conflict_error="collective declarations differ within a tuning replica",
+            ).values()
+        ):
+            return True
+    return False
 
 
 class ReplicaPreparation:
@@ -76,6 +121,7 @@ class ReplicaPreparation:
 
         self.role, self.rank, self.ranks = role, rank, tuple(ranks)
         self.share_across_ranks = share_across_ranks
+        self.operation_ranks = {}
         self.store = dist.FileStore(role.rendezvous, role.processes)
         # This group is independent of torch.distributed's default TP group.
         self.group = dist.ProcessGroupGloo(self.store, role.index * role.tensor_parallel + rank,
@@ -96,6 +142,8 @@ class ReplicaPreparation:
                 for data, length in zip(buffers, lengths, strict=True)]
 
     def prepare(self, session, requests, *, progress, autotune):
+        from .collectives import _format_deadlock, _remember_operation_ranks_for_rank
+
         job = state = None
         error = None
         allowed = {"collective_key": None}
@@ -116,6 +164,11 @@ class ReplicaPreparation:
                     None if state is None else state.ready_cache,
                     () if state is None else tuple(state.ready_tuning),
                     None if state is None else state.ready_collective_tuning))
+                local_start = self.role.index * self.role.tensor_parallel
+                local_states = states[local_start:local_start + self.role.tensor_parallel]
+                _remember_operation_ranks_for_rank(
+                    self.operation_ranks, local_states, self.ranks[self.rank]
+                )
                 if failures := [(index, item[2]) for index, item in enumerate(states) if item[2] is not None]:
                     raise RuntimeError(f"local tuning preparation failed: {failures}") from error
                 if all(item[0] for item in states):
@@ -123,6 +176,17 @@ class ReplicaPreparation:
                 allowed = authorization(states, replica=self.role.index, rank=self.rank,
                                         tensor_parallel=self.role.tensor_parallel, ranks=self.ranks,
                                         share_across_ranks=self.share_across_ranks)
+                if allowed == {"collective_key": None} and not _any_replica_can_advance(
+                    states,
+                    replicas=self.role.replicas,
+                    tensor_parallel=self.role.tensor_parallel,
+                    ranks=self.ranks,
+                    share_across_ranks=self.share_across_ranks,
+                ):
+                    raise RuntimeError(
+                        "local tuning preparation deadlocked across replicas: "
+                        f"{_format_deadlock(tuple(range(self.role.processes)), states)}"
+                    )
         except BaseException as failure:
             if job is not None:
                 try:
@@ -168,7 +232,10 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
     with source_roots(extra_source_roots), bind_export_options(initial_options):
         plan = Plan(recipe=recipe, **values)
         torch.cuda.set_device(0)
-        with CoreStorage(world=plan.world_size) as storage:
+        with CoreStorage(
+            world=plan.world_size,
+            worker_sm_count=plan.worker_sm_count,
+        ) as storage:
             try:
                 from .prepared_weights import PreparedCoreSource
 
@@ -183,6 +250,52 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
                 torch.cuda.synchronize()
             else:
                 raise RuntimeError("a tuning replica continued beyond kernel preparation")
+
+
+def _close_prepared(prepared) -> None:
+    close = getattr(prepared, "close", None)
+    if not callable(close):
+        return
+    active = sys.exc_info()[1]
+    try:
+        close()
+    except Exception as close_error:
+        if active is None:
+            raise
+        active.add_note(f"cleanup prepared.close() also failed: {close_error}")
+
+
+def _shutdown_replicas(
+    processes, *, timeout: float = _REPLICA_TERMINATE_TIMEOUT_SECONDS
+) -> None:
+    live = []
+    for worker in processes:
+        if worker.is_alive():
+            live.append(worker)
+        else:
+            worker.join(timeout=0)
+    if not live:
+        return
+    for worker in live:
+        if worker.is_alive():
+            try:
+                worker.terminate()
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + timeout
+    for worker in live:
+        if worker.is_alive():
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        else:
+            worker.join(timeout=0)
+    survivors = [worker for worker in live if worker.is_alive()]
+    for worker in survivors:
+        try:
+            worker.kill()
+        except ProcessLookupError:
+            pass
+    for worker in survivors:
+        worker.join()
 
 
 def prepare_recipe(prepare, snapshot, plan, **options):
@@ -231,7 +344,10 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         root = replace(plan, tuning_replica=role)
         values = {field.name: getattr(root, field.name) for field in fields(root) if field.name != "recipe"}
         values["checkpoint"] = replace(plan.checkpoint,
-            scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes))
+            scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes),
+            online_quantized_device_bytes=dict(plan.checkpoint.online_quantized_device_bytes))
+        prepared = None
+        completed = False
         try:
             for replica in range(1, replicas):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]
@@ -245,17 +361,16 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                 processes.append(worker)
             with compile_scope:
                 prepared = prepare(snapshot, root, **options)
+            deadline = time.monotonic() + _REPLICA_JOIN_TIMEOUT_SECONDS
             for worker in processes:
-                worker.join(timeout=60)
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
                 if worker.exitcode != 0:
-                    prepared.close()
                     raise RuntimeError(f"tuning replica {worker.name} exited with {worker.exitcode}")
+            completed = True
             return prepared
         finally:
-            for worker in processes:
-                if worker.is_alive():
-                    worker.terminate()
-                worker.join(timeout=10)
-                if worker.is_alive():
-                    worker.kill()
-                    worker.join()
+            try:
+                if not completed and prepared is not None:
+                    _close_prepared(prepared)
+            finally:
+                _shutdown_replicas(processes, timeout=_REPLICA_TERMINATE_TIMEOUT_SECONDS)

@@ -37,6 +37,9 @@ and mDNS records, see [native inference APIs](api.md).
   `HF_TOKEN_PATH`, `HF_HOME` — never `HF_HUB_CACHE` or `HF_ENDPOINT`);
   `TERM=dumb` (disables styling/animation); `TMPDIR` (fallback scratch,
   including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
+  `LD_PRELOAD`, `LD_LIBRARY_PATH` (`PATH` on Windows), `CUDA_HOME`, and
+  `CUDA_PATH` solely to locate `libnvJitLink` for export-time fat-cubin linking
+  ([core format](core-format-design.md));
   and on Unix, `HOME` solely as a home-directory fallback when the running UID
   has no system user-database entry (validated as a non-empty absolute path
   without `..` components; see
@@ -64,12 +67,30 @@ overrides (`--max-concurrency`, `--prefill-chunk-size`, `--autotune-effort`,
 `--no-compile`, and recipe-declared parameters), validates compatibility against
 the source core's weight semantics, tensor-parallel size, and GPU architecture,
 and invokes `Recipe.rebuild(importer, plan, ...)` to export a new signed core
-without reading the original checkpoint.
+without reading the original checkpoint. Multi-host rebuild (`--ranks > 1` with
+`--rendezvous`, `--checkpoint-token-file`, `--transfer-streams`, `--roce-ring`,
+`--roce-chain`) streams verified per-rank weight spans and frontend assets from
+rank zero to peers over authenticated fabric TCP channels. Unified multi-TP
+rebuild (`--tp N[,N...]`, `--fail-on-divergence`) rebuilds each listed
+tensor-parallel deployment from the matching source deployment and assembles one
+signed core sharing canonical LCM weight shards. Single-deployment rebuild also
+supports `--reuse-weights` to reuse the cached default version's signed weight
+hashes and mappings without rehashing live weight bytes.
+
+`ignition join --local-checkpoint [require|prefer]` lets a peer read verified
+`.safetensors` shards from a pinned Hub commit in its local `hub_cache`.
+Without the flag, the peer reads checkpoint ranges from rank zero.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
 - Serving & diagnostics: `run`, `plan`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
+- Prefix-cache pool server (Linux only; non-Linux platforms reject it): `selene`
+  (visible alias `cache-server`). Runs the centralized Selene KV-cache pool
+  manager (`selene-manager`) with shared-memory arenas, optional local NVMe
+  store, and optional TCP/TLS/mTLS/RDMA listeners without requiring `HOME` or
+  `config.toml` (explicit `--config` is rejected). See
+  [Selene manager](../selene-manager/README.md).
 - Standalone host updates: `update [--check] [--version VERSION] [--force]`
   updates an installation created by `install.sh` or `install.ps1` (identified by
   `install.json`) against official GitHub Releases verified with `SHA256SUMS`;
@@ -108,9 +129,18 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   mutually exclusive `--join-code` / `--accept-first`, `pair [--accept-mdns]`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
   (`discover`, `pair [--accept-mdns]`, `controllers`, `check`, `prepare`, `apply`, `update`,
-  `status`, `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing
-  `packages`, `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
+  `status`, `run`, `attach`, `stop`, `sleep`, `wake`, `resize`, `rm`, `forget`, `push`,
+  `cores` aliasing `packages`, `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
   [Orbit](orbit.md).
+- `flare orbit resize [--cluster NAME] (--target-kv-bytes BYTES | --delta-bytes
+  BYTES | --target-device-pages PAGES) [--timeout SECS] [GROUP]` resizes the
+  live KV cache of each matching running group. Rank zero's agent must advertise
+  `Hello.cache_capacity` to receive `frame::CACHE_CAPACITY` (frame 29) and forward
+  `POST /v1/cache/capacity` ([API](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)).
+  Exactly one target flag is required; `--delta-bytes` accepts negative values
+  to shrink, and `--timeout` (`1..=3600`, default `30`) bounds the drain before
+  rollback. The command prints each group's resulting active and maximum
+  device pages ([Orbit](orbit.md#gpus-and-groups)).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options (excluding
 rank 0's local `[memory] limit` and `[memory] reserve`) to paired peers; when `--hosts` is omitted on
@@ -168,9 +198,9 @@ four Helios `GraphOperation` ABI groups (`SpeculationParameters`,
 Recipes declare model-specific groups directly; undeclared flags raise usage
 errors, and resolved values serialize into `PreparationManifest`.
 
-- **Weight caching (`--no-weights` vs `--reuse-weights`, `export` only).**
-  Mutually exclusive, and both are rejected during unified multi-deployment
-  (`--tp` or recipe-declared multi-variant) export. Normal export hashes live
+- **Weight caching (`--no-weights` vs `--reuse-weights`, `export` and single-deployment `rebuild`).**
+  Mutually exclusive on `export`, and both are rejected during unified
+  multi-deployment (`--tp` or recipe-declared multi-variant) export or rebuild. Normal export hashes live
   weights and reuses matching cached blobs; `--no-weights` keeps live hashing
   and fails on any missing or changed weight payload (state and executable
   payloads still write fresh). `--reuse-weights` reuses the cached default
@@ -187,8 +217,8 @@ errors, and resolved values serialize into `PreparationManifest`.
   initializers, conflicting destination aliases (including zero-versus-stored
   overlaps), or declared weight-group spans lacking a matching retained view
   fail export.
-- **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
-  `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
+- **Unified multi-TP export and rebuild (`--tp`, `--fail-on-divergence`).**
+  `--tp N[,N...]` exports or rebuilds comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment
   sized by `--gpus`, or `--ranks` on multi-host exports). When `--tuning-gpus`
   is also supplied across multiple `--tp` sizes on single-host exports, each
@@ -274,9 +304,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--no-scheduler-cost-cache` stays hidden for profiling runs.
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
-  never inferred from `W`; uncaptured draft reductions fail before GPU
-  allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
-  retaining draft weights (freeing weights needs `--no-mtp` export).
+  never inferred from `W`; a positive draft limit must leave an eligible graph
+  catalog that satisfies the generation geometry described under
+  [`flare inspect`](#53-flare-inspect), or it fails before GPU allocation.
+  `--mtp-draft-tokens 0` disables draft execution/maintenance while retaining
+  draft weights (freeing weights needs `--no-mtp` export).
   `--[no-]mtp-adaptive-verification` stays hidden for live test compatibility;
   verification token budget and alpha curves are calibrated in code and
   `scripts/scheduling_sim/`. Execution ABI labels do not gate loading, and
@@ -414,6 +446,22 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   DRAM, `compression = auto`, bounded shutdown drain, graceful degradation under
   `--memory-limit`) remain gated on Section 4 isolation qualification
   ([TODO.txt](TODO.txt)).
+- **Disaggregated prefill delegation.** `--prefill-server URL` (repeatable,
+  `[server] prefill_servers`) configures a Decode instance to delegate prompt
+  prefill to one or more sibling Prefill `flare run` instances sharing the same
+  centralized `flare selene` pool (`--prefix-cache-pool` with
+  `--lossless-kv-compression off`, single-host serving). Pass
+  `--no-prefill-server` on Prefill or standalone launches when `[server]
+  prefill_servers` is configured in a shared `config.toml`, or place
+  `prefill_servers` in a Decode-specific `--config` file. Optional
+  `--prefill-handoff-policy fallback|strict` (`[server] prefill_handoff_policy`,
+  default `fallback`) controls whether RPC or Selene claim failures fall back to
+  local prefill or return HTTP `503`. Optional `--prefill-api-key-file PATH`
+  (`[server] prefill_api_key_file`) sends a Bearer token when Prefill enforces
+  `--api-key-file`. In `config.toml`, `prefill_handoff_policy` and
+  `prefill_api_key_file` apply only when disaggregated prefill servers are
+  active, leaving single-instance zero-argument `flare run <CORE>` unchanged.
+  See [disaggregated serving](disaggregated-serving.md).
 
 ### Runtime memory limits
 
@@ -434,13 +482,14 @@ classes outside the serving policy engine:
   to `memory`.
 - `unified_shared`: unified-DRAM workstations shared with an interactive
   desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
-  is omitted, automatic serving caps combined GPU and host serving allocations
-  at `min(50% of CUDA-visible total memory, available unified DRAM after
-  reserves, obtainable Windows commit)`, caps automatic concurrency at
-  `min(max_active, 4)`, and resolves `--kv-cache-limit auto` to `shared`
+  is omitted, the combined GPU and host budget starts at half of installed
+  RAM, capped at 80% of initially free unified memory. Available unified
+  DRAM after reserves and obtainable Windows commit bound every budget. Flare caps
+  automatic concurrency at `min(max_active, 4)` and resolves
+  `--kv-cache-limit auto` to `shared`
   (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)`
-  tokens plus private draft pages) so small models do not pin the entire 50%
-  ceiling at startup. Passing `--memory-limit greedy` or a numeric
+  tokens plus private draft pages) so small models do not pin the entire
+  budget at startup. Passing `--memory-limit greedy` or a numeric
   `--memory-limit` promotes concurrency and `--kv-cache-limit auto` resolution
   to `unified_dedicated` (`min(max_active, 8)` and `memory`).
 
@@ -495,14 +544,31 @@ retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
-Flare defaults to 50% of CUDA-visible unified memory. A GPU reporting 64 GiB
-gives Flare at most 32 GiB, whether other applications start before or after
-Flare. Available memory after the usual reserves and the Windows commit limit
-can reduce the budget further. The ceiling applies once across all integrated
-ranks on a host.
+the initial budget is `min(50% of installed RAM, 80% of free unified memory)`.
+Flare measures free memory before CUDA context creation and bounds it by
+CUDA-visible capacity and available Windows commit. All integrated ranks on
+the host share this budget. If Windows cannot report installed RAM, Flare
+starts at 50% of free unified memory.
+
+With 32 GiB installed, the initial budget stays at 16 GiB while at least
+20 GiB is free. With 16 GiB free, the 80% ceiling limits Flare to 12.8 GiB.
+
+Automatic single-host selection retries at the next multiple of 5% of free
+memory above the initial budget, then in five-point steps through 80%.
+If the initial choice offloads weights, Flare keeps that plan unless a
+resident deployment meets the preferred KV target without a single-request
+retry. For an explicit token target, the preferred fit includes up to 1 GiB
+for the automatic disk embedding row cache. The minimum fit still allows a
+smaller cache. Explicit embedding cache sizes take precedence.
+
+If nothing fits initially, Flare tries both resident and offload
+deployments. It keeps the first usable budget for each deployment while
+looking for a multi-request fit at the preferred context. A resident plan
+meeting that target ends the search. Pinning a deployment with
+`--deployment` skips the comparison.
 
 `--memory-limit greedy` uses available memory after the usual reserves without
-the 50% shared-workstation ceiling and promotes automatic concurrency and KV
+the shared-workstation ceiling and promotes automatic concurrency and KV
 policy to `unified_dedicated`. This is the default on discrete GPUs and
 dedicated Linux unified-memory hosts, including DGX Spark. Set
 `limit = "greedy"` under `[memory]` to persist that choice. The command line
@@ -537,8 +603,14 @@ Linux integrated GPUs, `Plan cache` appends `/proc/meminfo` `MemFree /
 MemAvailable / Cached`, warns on stderr when memory-limited with `MemAvailable
 - MemFree > 10 GiB`, and attaches those counts (with a `drop_caches` hint above
 `4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. On Linux
-hosts running with a nonzero embedding row cache, startup also warns on stderr
-when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
+hosts holding RAM-resident embedding tables (private anonymous or
+`--embedding-table-share-directory` `memfd` mappings) or a nonzero embedding
+row cache, startup inspects swap after catalog load and host prefix-cache
+allocations complete: when swapped resident table pages are found in
+`/proc/self/smaps`, Helios re-faults those mappings via `MADV_POPULATE_READ`
+if cgroup-clamped host RAM retains at least `512 MiB` of headroom beyond the
+swapped resident bytes, and warns on stderr if resident embedding tables or
+process `VmSwap` (with a nonzero row cache) remain at or above `1 MiB`.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
 
@@ -561,9 +633,23 @@ repository names for `flare` and `hyperflare` and queries each
 [model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
 separately. Each search returns up to 500 repositories. Flare combines
 successful searches, removes duplicates and matches the query against any
-part of the repository ID, ignoring case. It keeps up to 50 matches ranked
-by downloads before filtering by GPU. Use `flare models list` for the local
-cache.
+part of the repository ID, ignoring case. Use `flare models list` for the
+local cache.
+
+A missing or null Hub download count appears as `Downloads not tracked`
+(`"downloads": null` in JSON). Flare treats a reported zero as measured only
+when the repository root lists one of Hugging Face's default tracking files
+(`config.json`, `config.yaml`, `hyperparams.yaml`, `params.json` or
+`meta.yaml`). Otherwise the zero also appears as untracked. Measured counts,
+including `Downloads 0`, are numbers in JSON.
+
+Before GPU filtering, search selects up to 50 matches. It lists positive counts
+in descending order, then untracked repositories, then measured zeros. Within
+these groups, search breaks ties by repository update time (most recent first)
+and then by repository ID (ascending). If positive and untracked matches
+together exceed 50, search reserves up to 25 places for untracked repositories.
+Positive counts take the remaining places, and untracked repositories fill
+any places left over.
 
 By default, search uses the GPU platform detection from `flare download`
 and shows single-GPU deployments. Use `--platform` to choose a target
@@ -627,9 +713,12 @@ flare run ORG/MODEL@gb202 --filename model.safetensors --gpus 0,1,2,3
 ```
 Repositories hold prepared cores on GPU platform revisions such as `ad102`,
 `ga100` and `gb202`. Auto-detection queries PCI IDs via NVML in a short-lived
-process without initializing CUDA. It falls back to CUDA compute capability for
-`ga10b` and `gb10b`. Select GPUs of one platform or pass `--revision`, which
-also works without GPUs.
+process without initializing CUDA, and treats empty, whitespace, or
+leading-negative `CUDA_VISIBLE_DEVICES` masks as hiding all GPUs. When NVML
+omits PCI or capability data, is unavailable, or reports zero devices,
+detection falls back to CUDA driver compute capability for `ga10b` and
+`gb10b`. Select GPUs of one platform or pass `--revision`, which also works
+without GPUs.
 
 If the Hub returns HTTP 404 for an exact platform name in
 [`PLATFORMS`](../helios/src/core/naming.rs), Flare tries `<platform>-tp<K>`
@@ -739,7 +828,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
@@ -759,17 +848,17 @@ and `[updates]`, ignoring unused keys
 everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[memory]`, `[defaults] embedding_table_storage`, and the advisory
-`[paths] embedding_table_share` (attached only under the `ram` dropdown), while desktop forwarding of
-`[server] scheduler_policy`, `[models.<name>] served_model_name`, and
-`[models.<name>] embedding_table_storage` remains tracked in
-[TODO.txt](TODO.txt). `[roce]` applies to multi-host serving ranks, core
+`[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
+the advisory `[paths] embedding_table_share` (attached only when effective
+storage is `ram`), `[models.<name>] served_model_name`, and `[models.<name>]
+embedding_table_storage`. `[roce]` applies to multi-host serving ranks, core
 distribution, the agent's fabric transfers, `flare doctor`, and Ignition
 preparation on the host; it has no command-line flag and is never forwarded to
 other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
 `[models.<name>]` matches signed canonical IDs and aliases independently of
-filename or `--served-model-name` (conflicts error unless `--max-concurrency`
-overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
+filename or `--served-model-name` (conflicts error unless overridden by
+`--max-concurrency`, `--embedding-table-storage`, or a differing desktop
+`RuntimeSettings.embedding_table_storage`). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
 when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds, and any declared
 reasoning-effort vocabulary with its served default, come from core metadata
@@ -821,22 +910,32 @@ flare plan model.safetensors
 flare plan model.safetensors --gpus 0,1 --max-concurrency 4 --json
 ```
 
-The command accepts local paths, installed `MODEL[@VERSION]` names and cached
-Hub repositories. It keeps the installed version, checks signed metadata and
-uses the same isolated hardware probe and deployment selector as `flare run`.
-Use `--offline` to skip online publisher checks. By default, planning verifies
-signed metadata. `--verify-weights` also reads and hashes stored payload data.
-Planning never downloads a core, changes the default version, grants execution
-trust, creates serving contexts or starts a listener. Use `flare download` for
-a missing core and `flare orbit run CORE --dry-run` for multi-host placement.
+The command accepts local paths, installed `MODEL[@VERSION]` names, cached Hub
+repositories, and uncached Hugging Face repositories (`ORG/NAME[@REVISION]`).
+For local and cached cores, it keeps the installed version, verifies signed
+metadata, and uses the same isolated hardware probe and deployment selector as
+`flare run`. For uncached Hugging Face payload-format cores, it queries the
+revision file listing and fetches only the primary container's signed metadata
+tensors using bounded HTTP `Range` requests, refusing responses that ignore
+`Range` (such as HTTP 200 OK) without downloading bulk weights or modifying the
+core cache or trust store. Use `--offline` to restrict planning to local or
+cached cores and skip online publisher checks. By default, planning verifies
+signed metadata. `--verify-weights` also reads and hashes stored payload data
+and is rejected for uncached remote repositories because weight payloads are not
+downloaded. Planning never downloads bulk weights, changes the default version,
+grants execution trust, creates serving contexts or starts a listener. Use
+`flare download` to materialize a core locally and
+`flare orbit run CORE --dry-run` for multi-host placement.
 
-The report identifies the core, its publisher, and the cached Hub revision and
-commit when recorded. It describes the selected deployment, other deployments
-the selector considered, and why they ranked lower or failed a constraint.
-Pinning a deployment bypasses that comparison. GPU ordinals follow rank order.
-For automatic placement across multiple GPUs, `used_nvlink_clique` reports
-whether all selected GPUs have direct NVLink connections. The value is null
-when the planner did not make that choice.
+The report identifies the core, its publisher, and the cached or remote Hub
+revision and commit when recorded. For uncached remote repositories, it also
+reports the selected deployment's download closure in bytes and file count. It
+describes the selected deployment, other deployments the selector considered,
+and why they ranked lower or failed a constraint. Pinning a deployment bypasses
+that comparison. GPU ordinals follow rank order. For automatic placement across
+multiple GPUs, `used_nvlink_clique` reports whether all selected GPUs have
+direct NVLink connections. The value is null when the planner did not make that
+choice.
 
 The serving section shows the scheduler, bind address, idle sleep level, wake
 policy and prefix-cache offload settings. The CLI and config lines list
@@ -848,6 +947,12 @@ For payload cores, the pre-context feasibility check estimates concurrency,
 speculative verification widths, embedding storage and cache capacity. Use
 `--json` to compare the following values across runs.
 
+- `source` identifies the publisher and cached or remote Hub origin. For
+  uncached remote repositories, it sets `remote` to `true`, reports the
+  selected deployment's download closure in `download_bytes` and
+  `download_files`, and reports the HTTP `Range` response payload bytes
+  received from the primary container in `metadata_bytes_transferred`. These
+  four fields are omitted for local and cached cores.
 - `deployment_candidates` gives the selector's outcome and reason for each
   candidate it evaluated.
 - `memory_limit` records the requested setting or `null` for automatic sizing.
@@ -887,18 +992,29 @@ compatible GPU.
 Shared with `flare models inspect`. Existing, absolute, `./`, or `../` paths
 take precedence over `MODEL[@VERSION]` even with `@`. Verifies signed index and
 companion layout offline without weights, executables, CUDA, or consent prompts.
-Multi-deployment cores need `--deployment ID` or unique `--tensor-parallel N`
-(`flare run`, `flare orbit run`, and `flare orbit push` also accept
-`--deployment ID` on payload cores, omitting it to select automatically from
-hardware memory and serving flags); `--rank N` inspects one rank. Additive
+Multi-deployment cores need `--deployment ID` or a unique `--tensor-parallel N`.
+If both are supplied, `flare inspect` rejects a size that conflicts with the named
+deployment. `flare run`, `flare orbit run`, and `flare orbit push` also accept
+`--deployment ID` on payload cores and otherwise select automatically from
+hardware memory and serving flags. `--rank N` inspects one rank. Additive
 flags: `--memory-map`, `--graphs`, `--frontend`, `--all`, `--json`, `--plain`,
 `--unverified` (primary metadata only; conflicts with `--publisher-keys` /
 `--trust-store`). Declaring `DEVICE_POOL`, `async_transfers`, `external_extents`,
 tuning graphs, or persistent workers adds dynamic-pool output in text and JSON.
+The Model panel lists each captured MTP draft depth with the batch capacities
+of its speculative graphs (`draft depths`; JSON
+`speculation.captured_draft_depths`, read from the first inspected rank;
+unverified payload inspection omits it).
+Speculation widths and draft depths are independent: packed verification can
+capture shallower graphs at small batch capacities. With speculation enabled,
+`--mtp-draft-tokens N` limits each graph shape and sampling mode to its deepest
+eligible draft depth at or below `N`, and each retained lifecycle or width-one
+speculative batch capacity `B` requires a wider speculative graph when `2 × B`
+fits the selected verification token capacity.
 
 ### 5.4 `flare doctor`
 
-Checks Linux TP readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
+Checks Linux host preflight readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
@@ -918,6 +1034,21 @@ via NVML without creating a CUDA context:
   direct vs 1500 ring/switched). Applies the host's `[roce] devices` as serving
   does, naming the active devices it excludes and warning on a listed device
   serving cannot use, and states the `[roce] traffic_class` of the queue pairs.
+- **Linux Transparent Hugepages (`host.thp`)** (runs on all Linux hosts,
+  independent of GPU count or interconnect; omitted when
+  `/sys/kernel/mm/transparent_hugepage` is absent): reads `enabled`, `defrag`,
+  and `hpage_pmd_size` (validated against the kernel base page size with
+  2/32/512 MiB fallback for 4/16/64 KiB pages when `hpage_pmd_size` is absent)
+  and, on large-PMD hosts (`> 2 MiB`), `hugepages-2048kB/enabled` and
+  `hugepages-{pmd_kb}kB/enabled`. Reports `unverified` when `enabled`/`defrag`
+  cannot be read or `hpage_pmd_size` is invalid; `warn` (never `fail`) when
+  THP is disabled or unrecognized, when synchronous defrag prevents parallel
+  non-blocking `MappedHost` pre-faulting, when a large-PMD host uses `defer` or
+  `defer+madvise` (waking `kcompactd`), or when a large-PMD host with per-size
+  mTHP sysfs has `hugepages-2048kB` inactive for the active `MADV_HUGEPAGE`
+  policy; and `pass` otherwise. Warnings include a host-wide
+  `/etc/tmpfiles.d/flare-thp.conf` remediation (including `hugepages-2048kB`
+  only when per-size mTHP sysfs is present on a large-PMD host).
 - **Output.** JSON statuses `pass`, `fail`, `warn`, `unverified`,
   `not_applicable`; only `fail` exits nonzero. Non-Linux hosts report
   `not_applicable` and exit 0.
@@ -980,6 +1111,20 @@ and any present component indexes/shards pre-download, and verify all declared
 component directories and weight-bearing shards on local or post-download
 completeness checks (overlays and MXFP4-CSF containers never fall back to
 `model_index.json`).
+For local directories and declared Hub snapshots, when none of MXFP4-CSF
+`manifest.json`, Diffusers `model_index.json`, an indexed safetensors manifest,
+or a single-file safetensors payload matches, resolution consults
+`Recipe.shard_names(snapshot)` if declared (falling back to the declared
+`stored_bytes` when absent or returning `None`). Returned shard lists must be
+non-empty sequences of at most `4096` unique canonical relative `.safetensors`
+filenames; pre-download verification (`complete=False`) skips the hook when a
+declared Hub snapshot directory is absent, treats a hook `FileNotFoundError` as
+not applicable, rejects present empty shards while permitting absent shards,
+and local or post-download checks (`complete=True`) require every declared
+shard to be present and non-empty.
+Unregistered Hub `org/name[@rev]` lookups still require
+`model.safetensors.index.json` (matching single-file and consolidated
+safetensors handling).
 Core Ignition passes the checkpoint root to preparation for sidecars, provides
 `read_overlay_manifest` for speculative probing, and exposes fail-closed
 carrier/frontend asset lookup through `ResolvedModel.assets(hub_cache)`,

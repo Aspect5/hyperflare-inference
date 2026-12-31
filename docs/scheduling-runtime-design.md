@@ -29,7 +29,10 @@ confidence/prefix allocation, verification, and commit as one quantum),
 `DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
 alongside autoregressive steps via `RequestScheduler::plan_unified`,
 `DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
-[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)),
+and stateless single-pass `ENCODE` graphs (executed through `EncodeRuntime` and
+`EncodeCatalog` outside the continuation-state scheduler; see
+[helios/model-contract.md](../helios/model-contract.md#stateless-encoder-graphs-graphoperationencode)).
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 
@@ -191,7 +194,9 @@ clears `prefill_rate`, and leaves equal or downward transitions unchanged
 (later decode timing/acceptance updates leave physical prices intact until
 service occurs). Prefill normalizers read only the eligible prefill catalog
 (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`), excluding `MIXED` for
-`prompt_logprobs` and `deferred_prefill` requests. Among capacities giving a
+`prompt_logprobs` and `deferred_prefill` requests as well as any `MIXED` shape
+that does not declare the conditioning inputs required by a vision- or
+audio-conditioned prompt. Among capacities giving a
 request the same kind and prefill work, only the smallest measured capacity
 contributes. Among `MIXED` shapes giving it the same prefill work, a measured
 shape contributes only if no other measured shape with at most its rows,
@@ -355,11 +360,13 @@ raw replay/wall times, host dispatch/polling are excluded, and missing/zero
 intervals neither update nor freshen estimates.
 
 Fixed-work graphs and packed multi-request prefill graphs (`batch >= 2`) take
-the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
+the flat 9-sample rolling trimmed mean (dropping 2 extremes from each end for
+7–9 samples—averaging the middle 3–5 with 2-outlier breakdown per side—1 from
+each end for 3–6 samples, and the arithmetic mean for 1–2 samples). Solo
 (`batch == 1`) pure prefill (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`)
 and `MIXED` graphs define fill fraction `u = clamp(work, 1, capacity) / capacity`
 and context feature `h = u * (start_position / 4096)`, stratifying 9-sample
-medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`,
+trimmed means across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`,
 `0.0625 < u <= 0.45`, `0.45 < u <= 0.85`, `u > 0.85` × 4 context strata:
 `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
 for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
@@ -390,11 +397,42 @@ keep `work > 0` at `0`); capacities without observations in at least two distinc
 context strata spanning at least 4096 tokens borrow `theta_2 / peer_capacity` from the largest fresh strictly
 larger peer of the same kind (falling back from `TERMINAL_PREFILL` to `PREFILL`,
 and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
-(`estimate_ttl_ns`), remain usable for ranking and normalizers, and clear/replace
-on the next valid sample (time never turns a measured graph unknown), except that
-a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
-(`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
-replaces it on a follow-up replay within the freshness window. Packed
+(`estimate_ttl_ns`) and remain usable for ranking and normalizers (time never
+turns a measured graph unknown). Across all graph families (`ReplayTimes`,
+speculative context bins, `PrefillCostModel`, and `FixedCostTable`), unconfirmed
+entries (`< 3` samples, distinct from `ObservationState::Confirmed` on
+speculative bins which marks 2-sample confirmation for cold-start sibling
+clamping) replace directly on the next valid post-TTL sample, while confirmed
+entries (`>= 3` samples, including restored cost-cache priors loaded via
+`ActionCosts::restore_durations` from `~/.cache/flare/scheduler-costs`, schema
+4, seeded as 3-anchor baselines) apply symmetric post-TTL confirmation using
+median absolute deviation (MAD) with a 5% minimum jitter floor
+(`max(4 * MAD, median / 20)`): in-band samples append to the rolling window and
+refresh immediately without clearing sibling prefill strata; out-of-band samples
+(upward or downward spikes, or regime shifts) retain the prior trimmed mean,
+advance `last_attempt_ns` to avoid refresh-queue priority inversion, remain
+stale, and record a per-window pending sample. When the follow-up observation
+lands inside the prior band, the isolated outlier is discarded and the sample
+appends to the existing rolling window (preserving its full breakdown point);
+otherwise the window resolves to `[prior_estimate, first, second]` (adopting
+sustained slowdowns or speedups in two samples even when funded refresh cycles
+span more than one TTL; on restored speculative priors, two consecutive live replays strictly faster
+than the prior with `second < 0.75 * first` discard the cold-start first replay
+and confirm at `second`). In `PrefillCostModel`, once positive-fill strata hold
+at least 3 total samples, stale buckets and empty post-TTL strata also evaluate
+against the fitted model prediction band (`max(4 * pred * max_strata_rel_mad, 5%)`,
+where each stratum's relative MAD contribution is bounded by its residual relative
+MAD against the fitted predictor so deterministic intra-bin `(u, h)` spread does
+not widen the noise band): in-model `(u, h)` shifts inside a coarse stratum
+refresh directly without holding or clearing siblings, empty strata confirm
+out-of-band observations using real samples (never injecting a synthetic
+prediction anchor), and stale sibling strata are cleared only when a confirmed
+regime shift resolves (preserving any restored deep-context slope across in-band
+shallow replays until live deep context or a regime shift replaces it). In
+`PrefillCostModel`, `zero_fill` (`work == 0`) and positive-fill `strata` (`work > 0`) age, refresh, and report freshness
+independently (matching `Speculative`'s per-bin refresh filtering for `MIXED`
+candidates) so post-TTL decode-only `MIXED` steps never wipe positive-fill
+strata or trigger repeated refresh probes while `zero_fill` is fresh. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
@@ -424,15 +462,24 @@ backoff and the failure counter. Once at least one pure-prefill peer (solo or
 packed) is measured, unmeasured solo capacities `<= natural_fit` and unmeasured
 packed prefill shapes compete by `ValueRate` via a positive GPU-derived
 estimate: first a measured equal-capacity peer (preferring same batch class,
-then same graph kind), else linear interpolation between the nearest smaller
-peer (or fastest measured decode) and nearest strictly larger peer, else upward
-secant extrapolation from two smaller measured anchors (two largest smaller
-peers, or decode floor and largest smaller peer) whenever the larger anchor is
-strictly slower. First execution drains the queue (`!is_fresh`), commits as
-`TimingOrigin::Discovery` without earning refresh credit, and records actual GPU
-duration. Indeterminate (`0`) outranks determinate by useful value, then shorter
-time, more requests, less recently used requests, and smaller padding; unknown
-and stale dispatches drain the queue and recheck freshness on commit.
+then same graph kind; when a solo sibling lacks a current near-full observation
+or a retained prior near-full baseline that still bounds its zero-context
+full-chunk base cost, its prediction is capped across all work by the
+full-anchored peer estimate and the nearest strictly larger full-anchored peer),
+else linear interpolation between the nearest smaller peer (or fastest measured
+decode) and nearest strictly larger peer, else upward secant extrapolation from
+two smaller measured anchors (two largest smaller peers, or decode floor and
+largest smaller peer) whenever the larger anchor is strictly slower. Peer
+interpolation prefers full-anchored peers (near-full observations
+`pos_u_max > 0.85`, retained prior near-full baselines that still bound
+zero-context full-chunk base cost, or packed peers) before falling back to
+partial-only peers (capped by the nearest strictly larger full-anchored peer
+when one exists). First execution drains the queue
+(`!is_fresh`), commits as `TimingOrigin::Discovery` without earning refresh
+credit, and records actual GPU duration. Indeterminate (`0`) outranks
+determinate by useful value, then shorter time, more requests, less recently
+used requests, and smaller padding; unknown and stale dispatches drain the queue
+and recheck freshness on commit.
 
 ## Funded timing refresh
 
@@ -558,7 +605,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 15's split step barrier flags). Checkpoint cuts budget
+over rank-control protocol version 16's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (under a nonzero fraction, falling back to minimum padded
@@ -644,11 +691,11 @@ read-only, so writable request and inbound-restore allocations stay within
 shared host ranges, which local rank zero writes. Page-pressure eviction and
 snapshot quoting (`evict_for_pressure_cached`, `SnapshotQuotePool`, and
 `RequestScheduler::evict` via `PrefixCheckpointCache::evict_within_page_limit`)
-filter victims and count freed tail pages strictly below `writable_page_limit()`
+filter victims and count freed tail pages strictly below `writable_page_id_end()`
 on shared host-VMM topologies for both snapshot-aliased and pure paged-KV cores
 (with snapshot-aliased page-pressure paths routing through
 `evict_for_pressure_cached`, which also clamps `snapshot_pages` alias spans to
-`< writable_page_limit()`), so read-only host-VMM checkpoints are not evicted
+`< writable_page_id_end()`), so read-only host-VMM checkpoints are not evicted
 under writable VRAM pressure.
 Admission then rejects a request whose own page reservation exceeds
 `device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
@@ -770,6 +817,67 @@ Correctness relies on read-side KV masking:
   executors and `HostStore` with `0xFF`/`0x7F` tails left untouched in VRAM,
   while shipping `b12x` kernels are tested in `local-inference-lab/flashinfer`.
 
+### Live VMM KV cache resizing
+
+[`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
+changes how many device VRAM pages back the KV pool while requests keep decoding
+([runtime core](runtime-core-design.md)). The scheduler represents unmapped
+device pages as one hole `[balloon_hole_start, balloon_hole_end)` inside
+`[0, device_pages)`; `device_pages` stays the startup boundary and the active
+device capacity is `device_pages` minus the hole width. Pages above the
+resizable range stay mapped outside the hole.
+
+- **Shrink start:** `begin_balloon_shrink_range` records the hole, moves free
+  hole pages into `ballooned_device_pages`, and moves free snapshots whose
+  alias page range intersects a non-empty hole into `ballooned_snapshots`.
+  Released hole pages and snapshots return to those withheld sets instead of
+  the free sets, so selection, quotes, reservations, and the pending
+  retirement projection never offer a withheld page or snapshot row.
+  `share_snapshot_pages` re-evaluates the withheld snapshots against an
+  existing hole whenever snapshot aliases are configured.
+- **Admission during a shrink:** terminal `AdmissionError::Context` checks use
+  the pool size minus the hole (`effective_total_page_limit`). While a shrink
+  is still draining, a request that exceeds the reduced pool but fits the
+  previous one receives retryable `AdmissionError::Capacity`, and growable
+  decoders are not truncated to the provisional size.
+- **Writable capacity versus page IDs:** the hole lowers the number of
+  writable pages a demand can hold (`writable_page_capacity`: active device
+  pages under shared host-VMM backing, else every mapped page) but not the
+  page-ID range those pages occupy (`writable_page_id_end`: `device_pages`
+  under shared host-VMM backing, else every page). Snapshot selection,
+  quotes, and pending-retirement projections bound page IDs by the ID range,
+  so active pages above a hole that ends below `device_pages`, and host-VMM
+  pages above the device boundary, stay writable. The reclaim walk and
+  page-pressure victim ordering count no page inside the hole as released,
+  because releasing it parks it.
+- **Drain:** each runtime pass first retires idle, GPU-quiescent checkpoints
+  whose snapshot intersects the hole (single-node eviction or ancestor
+  compaction first, then the idle subtree of a holder with several children),
+  because a snapshot row cannot migrate with its KV pages. It then migrates
+  idle checkpoint pages out of the hole in urgent batches of up to 256 pages
+  to lower device pages or host-VMM pages through the migration path above,
+  or, without a destination or migration support, evicts cold checkpoint
+  subtrees holding hole pages. Serving, admission, and graph submission
+  continue between passes. Pinned checkpoints and active requests keep their
+  hole pages until they release them.
+- **Commit and rollback:** once every hole page is withheld and no migration,
+  export, or host-store transfer is in flight, the runtime stops submitting
+  graph steps, waits for submitted ones to complete, synchronizes the
+  executor, and unmaps the hole. A drain or quiesce timeout, shutdown, or a
+  VMM controller rejection before any unmap restores the previous hole and
+  returns every withheld page and snapshot that no longer intersects it.
+  Growing maps the backing first, then shrinks or removes the hole and
+  returns the released pages and snapshots to the free sets.
+  `set_device_pages` clears any hole.
+- **Formal lifecycle verification:** `verification/helios-lifecycle/check.py`
+  mutates the shrink-start withholding, the empty-hole guard, the withholding
+  of snapshots configured after a hole opens, release routing, quote and
+  projection reuse, the writable page-ID bound in snapshot selection and
+  shared host-VMM projections, the reclaim walk's hole exclusion, drain-loop
+  holder eviction, and the resize plan's requirement that aliased rows
+  publish a conflicting KV range. The scheduler, runtime, and resize plan
+  tests must detect each mutation.
+
 ## Policy preferences
 
 `PolicyConfig` (`helios/src/scheduler/policy.rs`), set before admission via
@@ -788,9 +896,9 @@ Correctness relies on read-side KV masking:
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
-| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
+| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables); an image request waiting for image preparation or a window handoff is skipped until it can run |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
-| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
 | `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |

@@ -25,12 +25,14 @@ use std::{
 };
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
-    SleepLevel, SleepOutcome, Upload, WakeOutcome,
+    CacheCapacityVmmGeometry, CacheResizeVmmOutcome, ExecutionManifest, FrameCompletion,
+    GraphExecutor, OwnedUpload, RankStream, SleepController, SleepLevel, SleepOutcome, Upload,
+    WakeOutcome,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     threaded::protocol,
     watchdog::{
-        RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
+        GraphDeadline, RankWedgeWatchdog, RenewOutcome, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
+        WatchdogState,
     },
 };
 use crate::{AdmissionError, Error, Result, Shutdown, cache::Fence, offload::OffloadPriority};
@@ -41,6 +43,8 @@ fn encode_recoverable_error(err: &Error) -> Vec<u8> {
         Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
             REPLY_RECOVERABLE_CAPACITY
         }
+        Error::Admission(AdmissionError::Feature(_)) => REPLY_RECOVERABLE_FEATURE,
+        Error::Admission(AdmissionError::Conflict(_)) => REPLY_RECOVERABLE_CONFLICT,
         _ => REPLY_RECOVERABLE_INVALID,
     };
     let msg = err.to_string();
@@ -53,7 +57,7 @@ fn encode_recoverable_error(err: &Error) -> Vec<u8> {
 fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8]> {
     let (&status, rest) = reply
         .split_first()
-        .ok_or_else(|| invalid(format!("rank {rank} returned empty sleep/wake reply")))?;
+        .ok_or_else(|| invalid(format!("rank {rank} returned empty control reply")))?;
     match status {
         REPLY_OK => Ok(rest),
         REPLY_RECOVERABLE_INVALID => Err(Error::admission(
@@ -64,8 +68,16 @@ fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8
             AdmissionError::Capacity,
             format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
         )),
+        REPLY_RECOVERABLE_FEATURE => Err(Error::admission(
+            AdmissionError::Feature,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
+        REPLY_RECOVERABLE_CONFLICT => Err(Error::admission(
+            AdmissionError::Conflict,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
         other => Err(invalid(format!(
-            "rank {rank} returned unknown sleep/wake status {other}"
+            "rank {rank} returned unknown control status {other}"
         ))),
     }
 }
@@ -113,6 +125,78 @@ struct Peer {
     channel: Channel,
 }
 
+/// Suppress a relay only when its recipient supplied all of the progress.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ProgressSources {
+    #[default]
+    None,
+    Peer(usize),
+    Multiple,
+}
+
+impl ProgressSources {
+    fn record_local(&mut self) {
+        *self = Self::Multiple;
+    }
+
+    fn record_peer(&mut self, peer: usize) {
+        *self = match *self {
+            Self::None => Self::Peer(peer),
+            Self::Peer(p) if p == peer => Self::Peer(peer),
+            _ => Self::Multiple,
+        };
+    }
+}
+
+/// Coalesce completion batches into rate-limited reports per frame.
+struct FrameProgress {
+    deadline: GraphDeadline,
+    last_sent: Instant,
+    sequence: u64,
+    sources: ProgressSources,
+}
+
+impl FrameProgress {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: GraphDeadline::new(now),
+            last_sent: now,
+            sequence: 0,
+            sources: ProgressSources::None,
+        }
+    }
+
+    fn promote(&mut self, now: Instant, watchdog: &WatchdogState) {
+        self.deadline.promote(now, watchdog);
+        self.sources = ProgressSources::None;
+        self.last_sent = now;
+    }
+
+    fn observe_local(&mut self, now: Instant, timeout: Duration, watchdog: &WatchdogState) {
+        if self.deadline.observe_disk(now, timeout, watchdog) {
+            self.sources.record_local();
+        }
+    }
+
+    fn report(&mut self, now: Instant, timeout: Duration) -> Option<(ProgressSources, u64)> {
+        if self.sources == ProgressSources::None
+            || now.saturating_duration_since(self.last_sent)
+                < super::watchdog::disk_progress_report_interval(timeout)
+        {
+            return None;
+        }
+        self.last_sent = now;
+        self.sequence += 1;
+        Some((std::mem::take(&mut self.sources), self.sequence))
+    }
+}
+
+#[derive(Default)]
+struct PeerResult {
+    progress_sequence: u64,
+    output_digests: Vec<protocol::OutputDigest>,
+}
+
 struct Pending {
     fence: Fence,
     graph: usize,
@@ -121,20 +205,20 @@ struct Pending {
     grammar_dma_rows: usize,
     grammar_masks_sent: bool,
     uploads: Vec<OwnedUpload>,
-    dispatched: Instant,
+    progress: FrameProgress,
     committed: bool,
     queued: bool,
     ready: Vec<bool>,
     completions: Vec<Option<FrameCompletion>>,
-    peer_output_digests: Vec<Vec<protocol::OutputDigest>>,
+    peer_results: Vec<PeerResult>,
 }
-impl Pending {
-    fn uploads(&self) -> Vec<Upload<'_>> {
-        self.uploads.iter().map(|upload| Upload {
-            buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
-        }).collect()
-    }
+
+fn borrowed_uploads(owned: &[OwnedUpload]) -> Vec<Upload<'_>> {
+    owned.iter().map(|upload| Upload {
+        buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
+    }).collect()
 }
+
 impl protocol::PendingFrame for Pending {
     fn fence(&self) -> Fence {
         self.fence
@@ -147,6 +231,9 @@ impl protocol::PendingFrame for Pending {
     }
     fn committed(&self) -> bool {
         self.committed
+    }
+    fn dispatched(&self) -> Instant {
+        self.progress.deadline.dispatched
     }
     fn ready(&self) -> &[bool] {
         &self.ready
@@ -188,6 +275,24 @@ fn read_identity(bytes: &[u8]) -> Result<(Fence, usize)> {
     let value = (Fence(reader.number()? as u64), reader.number()?);
     reader.end()?;
     Ok(value)
+}
+
+fn progress_packet(fence: Fence, graph: usize, sequence: u64) -> [u8; 24] {
+    let mut bytes = [0; 24];
+    bytes[..16].copy_from_slice(&identity(fence, graph));
+    bytes[16..].copy_from_slice(&sequence.to_le_bytes());
+    bytes
+}
+
+fn read_progress(bytes: &[u8]) -> Result<(Fence, usize, u64)> {
+    let mut reader = Reader(bytes);
+    let (fence, graph) = read_identity(reader.bytes(16)?)?;
+    let sequence = reader.number()? as u64;
+    reader.end()?;
+    if sequence == 0 {
+        return Err(invalid("invalid rank disk progress sequence"));
+    }
+    Ok((fence, graph, sequence))
 }
 
 trait ParallelRankEngine {
@@ -561,7 +666,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             return Err(error);
         }
-        let watchdog_state = Arc::new(WatchdogState::new());
+        let watchdog_state = Arc::new(WatchdogState::for_ranks([local.manifest()]));
         let watchdog = RankWedgeWatchdog::spawn(
             "flare-watchdog",
             || false,
@@ -696,6 +801,37 @@ impl TensorParallelExecutor {
 
     pub(crate) fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
         self.0.replay_wake_tuning(timeout)
+    }
+
+    pub(crate) fn query_peers_cache_capacity(
+        &mut self,
+    ) -> Result<Vec<Option<CacheCapacityVmmGeometry>>> {
+        self.0.query_peers_cache_capacity()
+    }
+
+    pub(crate) fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<(u32, u64)> {
+        self.0.align_peers_cache_capacity(target_pages)
+    }
+
+    pub(crate) fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<CacheResizeVmmOutcome> {
+        self.0.resize_kv_peers(target_pages, previous_pages, timeout)
+    }
+
+    pub(crate) fn rollback_kv_peers(
+        &mut self,
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.0.rollback_kv_peers(previous_pages, timeout)
+    }
+
+    pub(crate) fn poison_peer_state(&mut self, error: Error) {
+        self.0.poison_peer_state(error);
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -992,7 +1128,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             blocks_following,
             grammar_dma_rows,
             grammar_masks_sent: grammar_dma_rows == 0,
-            dispatched: Instant::now(),
+            progress: FrameProgress::new(self.watchdog_state.graph_now()),
             committed: false,
             queued,
             uploads: uploads
@@ -1005,7 +1141,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .collect(),
             ready: vec![false; self.peers.len()],
             completions: (0..=self.peers.len()).map(|_| None).collect(),
-            peer_output_digests: vec![Vec::new(); self.peers.len()],
+            peer_results: (0..self.peers.len()).map(|_| PeerResult::default()).collect(),
         });
         let result = wire::prepare_with_grammar_into(
             &mut self.prepare_buf,
@@ -1231,6 +1367,27 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                             self.last_activity = Instant::now();
                         }
                         self.watchdog_state.record_progress();
+                    } else if tag == DISK_PROGRESS {
+                        let (fence, graph, sequence) = read_progress(&bytes)?;
+                        let frame = self.pending.iter_mut().find(|frame| {
+                            frame.committed && frame.fence == fence && frame.completions[index + 1].is_none()
+                        }).ok_or_else(|| invalid("unexpected rank disk progress"))?;
+                        let previous = &mut frame.peer_results[index].progress_sequence;
+                        if graph != frame.graph || sequence <= *previous {
+                            return Err(invalid("stale or ineligible rank disk progress"));
+                        }
+                        match frame.progress.deadline.renew(
+                            self.watchdog_state.graph_now(), self.timeout, &self.watchdog_state,
+                        ) {
+                            RenewOutcome::Renewed => {
+                                *previous = sequence;
+                                frame.progress.sources.record_peer(index);
+                            }
+                            RenewOutcome::Expired => {}
+                            RenewOutcome::Ineligible => {
+                                return Err(invalid("stale or ineligible rank disk progress"));
+                            }
+                        }
                     } else if tag == COMPLETE {
                         let mut reader = Reader(&bytes);
                         let fence = Fence(reader.number()? as u64);
@@ -1280,7 +1437,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         if let Some(frame) =
                             self.pending.iter_mut().find(|frame| frame.fence == fence)
                         {
-                            frame.peer_output_digests[index] = output_digests;
+                            frame.peer_results[index].output_digests = output_digests;
                         }
                         #[cfg(unix)]
                         {
@@ -1373,17 +1530,6 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             return Ok(None);
         }
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
-        }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
             #[cfg(unix)]
@@ -1393,10 +1539,26 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.watchdog_state.record_progress();
         }
         self.poll_peer_channels()?;
+        let completed = protocol::pop_completed_front(&mut self.pending);
+        let now = self.watchdog_state.graph_now();
+        if let Some(frame) = self.pending.front_mut() {
+            if let Some(done) = &completed {
+                if frame.committed || !done.progress.deadline.expired(now, self.timeout) {
+                    frame.progress.promote(now, &self.watchdog_state);
+                }
+            } else if frame.committed && frame.completions[0].is_none() {
+                frame.progress.observe_local(now, self.timeout, &self.watchdog_state);
+            }
+        }
         for frame in &mut self.pending {
+            if !frame.completions.iter().all(Option::is_some)
+                && frame.progress.deadline.expired(now, self.timeout)
+            {
+                break;
+            }
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
-            let uploads = frame.uploads();
+            let uploads = borrowed_uploads(&frame.uploads);
             if self.local.validate_submission_step(
                 frame.graph,
                 &uploads,
@@ -1407,6 +1569,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
             let payload = identity(frame.fence, frame.graph);
+            frame.progress.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
+            frame.progress.deadline.arm(
+                self.local.manifest().graphs[frame.graph].kind,
+                &self.watchdog_state,
+            );
             protocol::commit_and_launch(
                 &mut self.peers,
                 |peer| peer.channel.send(COMMIT, &payload),
@@ -1433,25 +1600,46 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.watchdog_state.record_progress();
         }
         self.flush_grammar_masks()?;
-        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+        let Some(mut frame) = completed else {
+            let pending_count = self.pending.len();
+            if let Some(frame) = self.pending.front_mut() {
+                if frame.progress.deadline.expired(now, self.timeout) {
+                    return Err(invalid(protocol::format_completion_deadline_error(
+                        frame,
+                        self.local.manifest(),
+                        now.saturating_duration_since(frame.progress.deadline.dispatched),
+                        frame.progress.deadline.stalled(now),
+                        pending_count,
+                    )));
+                }
+                if frame.committed && let Some((sources, sequence)) = frame.progress.report(now, self.timeout) {
+                    let packet = progress_packet(frame.fence, frame.graph, sequence);
+                    for (index, peer) in self.peers.iter_mut().enumerate() {
+                        if frame.completions[index + 1].is_none() && sources != ProgressSources::Peer(index) {
+                            peer.channel.send(DISK_PROGRESS, &packet)?;
+                        }
+                    }
+                }
+            }
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();
         let descriptor = &self.local.manifest().graphs[root.graph_index];
         let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
-        let peer_digests = frame.peer_output_digests;
+        let peer_results = frame.peer_results;
         for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
             let completion = completion.unwrap();
             let agreement = if uses_speculative_agreement(descriptor) {
                 agree_speculative
             } else { agree };
             agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            protocol::agree_output_digests(&root_digests, &peer_digests[index])
+            protocol::agree_output_digests(&root_digests, &peer_results[index].output_digests)
                 .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
-        root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        root.timing.wall_ns = self.watchdog_state.graph_now()
+            .saturating_duration_since(frame.progress.deadline.dispatched).as_nanos().min(u64::MAX as u128) as u64;
         if allow_rollover && self.local.needs_collective_rollover() {
             self.reset_pending = true;
         }
@@ -1542,6 +1730,20 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         reply_tag: u8,
         timeout: Duration,
     ) -> Result<Vec<Vec<u8>>> {
+        let all_peers: Vec<usize> = (0..self.peers.len()).collect();
+        self.exchange_idle_peers_selected(&all_peers, sync_local, send_tag, payload, reply_tag, timeout)
+            .map(|pairs| pairs.into_iter().map(|(_, reply)| reply).collect())
+    }
+
+    fn exchange_idle_peers_selected(
+        &mut self,
+        peer_indices: &[usize],
+        sync_local: bool,
+        send_tag: u8,
+        payload: &[u8],
+        reply_tag: u8,
+        timeout: Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
@@ -1554,24 +1756,23 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.local.synchronize_idle()?;
         }
         let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
-        let operation = (|| -> Result<Vec<Vec<u8>>> {
-            for peer in &mut self.peers {
+        let operation = (|| -> Result<Vec<(usize, Vec<u8>)>> {
+            for &index in peer_indices {
+                let peer = &mut self.peers[index];
                 #[cfg(not(unix))]
                 peer.channel.nonblocking(false)?;
                 peer.channel.send(send_tag, payload)?;
             }
-            let mut replies = Vec::with_capacity(self.peers.len());
-            for peer in &mut self.peers {
-                replies.push(peer.channel.receive_until(reply_tag, deadline)?);
+            let mut replies = Vec::with_capacity(peer_indices.len());
+            for &index in peer_indices {
+                let reply = self.peers[index].channel.receive_until(reply_tag, deadline)?;
+                replies.push((index, reply));
             }
             Ok(replies)
         })();
         match operation {
             Ok(replies) => Ok(replies),
-            Err(error) => {
-                self.poison = Some(error.clone());
-                Err(error)
-            }
+            Err(error) => self.poison(error),
         }
     }
 
@@ -1781,6 +1982,202 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Err(err);
         }
         Ok(WakeOutcome { restored_bytes })
+    }
+
+    fn poison<T>(&mut self, err: Error) -> Result<T> {
+        self.poison = Some(err.clone());
+        Err(err)
+    }
+
+    fn exchange_idle_peer_subset(
+        &mut self,
+        peer_indices: &[usize],
+        send_tag: u8,
+        payload: &[u8],
+        reply_tag: u8,
+        timeout: Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        self.exchange_idle_peers_selected(
+            peer_indices,
+            false,
+            send_tag,
+            payload,
+            reply_tag,
+            timeout,
+        )
+    }
+
+    fn query_peers_cache_capacity(&mut self) -> Result<Vec<Option<CacheCapacityVmmGeometry>>> {
+        let replies = self.exchange_idle_peers(
+            false,
+            RESIZE_KV,
+            &[RESIZE_KV_OP_QUERY],
+            RESIZED_KV,
+            TIMEOUT,
+        )?;
+        let mut geometries = Vec::with_capacity(replies.len());
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => match decode_cache_capacity_geometry_payload(payload) {
+                    Ok(geom) => geometries.push(geom),
+                    Err(err) => return self.poison(err),
+                },
+                Err(err @ Error::Admission(_)) => return Err(err),
+                Err(err) => return self.poison(err),
+            }
+        }
+        Ok(geometries)
+    }
+
+    fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<(u32, u64)> {
+        let req = encode_resize_kv_target(RESIZE_KV_OP_ALIGN, target_pages);
+        let replies = self.exchange_idle_peers(false, RESIZE_KV, &req, RESIZED_KV, TIMEOUT)?;
+        let mut max_aligned = target_pages;
+        let mut total_bytes = 0u64;
+        let mut recoverable_err: Option<Error> = None;
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => match decode_cache_capacity_align_payload(payload) {
+                    Ok((aligned, bytes)) => {
+                        if aligned < target_pages {
+                            return self.poison(invalid(format!(
+                                "rank {} aligned KV cache target {target_pages} downward to {aligned}",
+                                index + 1
+                            )));
+                        }
+                        max_aligned = max_aligned.max(aligned);
+                        total_bytes = total_bytes.saturating_add(bytes);
+                    }
+                    Err(err) => return self.poison(err),
+                },
+                Err(err @ Error::Admission(_)) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+                Err(err) => return self.poison(err),
+            }
+        }
+        if let Some(err) = recoverable_err {
+            return Err(err);
+        }
+        Ok((max_aligned, total_bytes))
+    }
+
+    fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<CacheResizeVmmOutcome> {
+        let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
+        let req = encode_resize_kv_target(RESIZE_KV_OP_EXECUTE, target_pages);
+        let replies = self.exchange_idle_peers(true, RESIZE_KV, &req, RESIZED_KV, wait)?;
+        let mut active_device_bytes = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        let mut restored_bytes = 0u64;
+        let mut recoverable_err: Option<Error> = None;
+        let mut resized_peers = Vec::new();
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => match decode_cache_resize_outcome_payload(payload) {
+                    Ok(outcome) => {
+                        if outcome.active_device_pages != target_pages {
+                            return self.poison(invalid(format!(
+                                "rank {} resized KV cache to {} pages instead of expected {target_pages}",
+                                index + 1,
+                                outcome.active_device_pages
+                            )));
+                        }
+                        if outcome.reclaimed_bytes > 0 || outcome.restored_bytes > 0 {
+                            resized_peers.push(index);
+                        }
+                        active_device_bytes =
+                            active_device_bytes.saturating_add(outcome.active_device_bytes);
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
+                        restored_bytes = restored_bytes.saturating_add(outcome.restored_bytes);
+                    }
+                    Err(err) => return self.poison(err),
+                },
+                Err(err @ Error::Admission(_)) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+                Err(err) => return self.poison(err),
+            }
+        }
+        if let Some(err) = recoverable_err {
+            if !resized_peers.is_empty()
+                && let Err(rb_err) =
+                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)
+            {
+                return self.poison(invalid(format!(
+                    "KV cache resize rollback failed to restore peers to {previous_pages} pages after peer rejected ({err}): {rb_err}"
+                )));
+            }
+            return Err(err);
+        }
+        Ok(CacheResizeVmmOutcome {
+            active_device_pages: target_pages,
+            active_device_bytes,
+            reclaimed_bytes,
+            restored_bytes,
+        })
+    }
+
+    fn rollback_kv_peers(&mut self, previous_pages: u32, timeout: Duration) -> Result<()> {
+        let all_peers: Vec<usize> = (0..self.peers.len()).collect();
+        self.rollback_kv_peers_subset(&all_peers, previous_pages, timeout)
+    }
+
+    fn rollback_kv_peers_subset(
+        &mut self,
+        peer_indices: &[usize],
+        previous_pages: u32,
+        timeout: Duration,
+    ) -> Result<()> {
+        if peer_indices.is_empty() {
+            return Ok(());
+        }
+        let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
+        let req = encode_resize_kv_target(RESIZE_KV_OP_EXECUTE, previous_pages);
+        let replies =
+            self.exchange_idle_peer_subset(peer_indices, RESIZE_KV, &req, RESIZED_KV, wait)?;
+        for (index, reply) in replies {
+            match decode_recoverable_status(index + 1, &reply) {
+                Ok(payload) => match decode_cache_resize_outcome_payload(payload) {
+                    Ok(outcome) => {
+                        if outcome.active_device_pages != previous_pages {
+                            return self.poison(invalid(format!(
+                                "rank {} rolled back KV cache to {} pages instead of expected {previous_pages}",
+                                index + 1,
+                                outcome.active_device_pages
+                            )));
+                        }
+                    }
+                    Err(err) => return self.poison(err),
+                },
+                Err(err) => {
+                    let fatal = if matches!(err, Error::Execution(_)) {
+                        err
+                    } else {
+                        invalid(format!(
+                            "KV cache resize rollback to {previous_pages} pages failed on rank {}: {err}",
+                            index + 1
+                        ))
+                    };
+                    return self.poison(fatal);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poison_peer_state(&mut self, error: Error) {
+        if self.poison.is_none() {
+            self.poison = Some(error);
+        }
     }
 
     /// Coordinate concurrent post-wake `TUNE`/`TUNED` replay across rank zero and every peer for
@@ -2123,28 +2520,84 @@ struct PeerGrammarScratch {
     compact_masks: Vec<i32>,
 }
 
+struct PeerFrame {
+    fence: Fence,
+    graph: usize,
+    progress: FrameProgress,
+    coordinator_sequence: u64,
+}
+
+impl PeerFrame {
+    fn new(fence: Fence, graph: usize, manifest: &ExecutionManifest, watchdog: &WatchdogState) -> Self {
+        let mut progress = FrameProgress::new(watchdog.graph_now());
+        progress.deadline.arm(manifest.graphs[graph].kind, watchdog);
+        Self { fence, graph, progress, coordinator_sequence: 0 }
+    }
+}
+
+fn finish_peer_frame(started: &mut VecDeque<PeerFrame>, watchdog: &WatchdogState) {
+    started.pop_front();
+    if let Some(next) = started.front_mut() {
+        next.progress.promote(watchdog.graph_now(), watchdog);
+    }
+}
+
+/// A report can cross COMPLETE in the other direction. Consume it without
+/// waking the watchdog or treating it as a command for another frame.
+fn peer_command<E: ParallelRankEngine>(
+    channel: &mut Channel,
+    active: bool,
+    executor: &E,
+    started: &mut VecDeque<PeerFrame>,
+    watchdog: &WatchdogState,
+    timeout: Duration,
+) -> Result<Option<(u8, Vec<u8>)>> {
+    let message = if active {
+        #[cfg(not(unix))]
+        channel.nonblocking(true)?;
+        let message = channel.poll();
+        #[cfg(not(unix))]
+        channel.nonblocking(false)?;
+        message?
+    } else {
+        Some(channel.wait(true)?)
+    };
+    let Some((DISK_PROGRESS, bytes)) = message else { return Ok(message) };
+    let (fence, graph, sequence) = read_progress(&bytes)?;
+    let Some(frame) = started.iter_mut().find(|frame| frame.fence == fence) else {
+        if fence.0 < executor.next_fence()?.0 {
+            return Ok(None);
+        }
+        return Err(invalid("unexpected coordinator disk progress"));
+    };
+    if graph != frame.graph || sequence <= frame.coordinator_sequence {
+        return Err(invalid("stale or ineligible coordinator disk progress"));
+    }
+    match frame.progress.deadline.renew(watchdog.graph_now(), timeout, watchdog) {
+        RenewOutcome::Renewed => frame.coordinator_sequence = sequence,
+        RenewOutcome::Expired => {}
+        RenewOutcome::Ineligible => return Err(invalid("stale or ineligible coordinator disk progress")),
+    }
+    Ok(None)
+}
+
 /// Drain graph frames already submitted on a peer before abandoning after an undrained migration.
 fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     executor: &mut E,
     channel: &mut Channel,
     leases: &mut crate::offload::PeerGraphLeases,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<PeerFrame>,
     completion_buf: &mut Vec<u8>,
     grammar_scratch: &mut PeerGrammarScratch,
     watchdog_state: &Arc<WatchdogState>,
     timeout: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
+    let fallback_deadline = watchdog_state.graph_now() + timeout;
     let mut channel_closed = false;
     while executor.outstanding() != 0 {
         let mut made_progress = false;
         if !channel_closed {
-            #[cfg(not(unix))]
-            let _ = channel.nonblocking(true);
-            let message = channel.poll();
-            #[cfg(not(unix))]
-            let _ = channel.nonblocking(false);
-            match message {
+            match peer_command(channel, true, executor, started, watchdog_state, timeout) {
                 Ok(Some((GRAMMAR_MASKS, bytes))) => {
                     let delivered = wire::decode_grammar_masks_into(
                         &bytes,
@@ -2185,7 +2638,7 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
         }
         if let Some(completed) = executor.poll()? {
             leases.release_through(completed.fence);
-            started.pop_front();
+            finish_peer_frame(started, watchdog_state);
             if !channel_closed {
                 wire::completion_into(&completed, completion_buf);
                 wire::append_output_digests(completion_buf, &completed.outputs);
@@ -2194,11 +2647,25 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
             watchdog_state.record_progress();
             continue;
         }
-        if Instant::now() >= deadline {
+        let now = watchdog_state.graph_now();
+        let expired_message = if let Some(frame) = started.front_mut() {
+            frame.progress.deadline.observe_disk_and_expired(now, timeout, watchdog_state).then(|| {
+                frame.progress.deadline.format_peer_deadline_error(
+                    "rank graph completion deadline expired during drain",
+                    frame.fence,
+                    frame.graph,
+                    now,
+                )
+            })
+        } else {
+            (now >= fallback_deadline)
+                .then(|| "rank graph completion deadline expired during drain".to_string())
+        };
+        if let Some(message) = expired_message {
             if let Some(gd) = &executor.manifest().grammar_delivery {
                 gd.controller.cancel();
             }
-            return Err(invalid("rank graph completion deadline expired during drain"));
+            return Err(invalid(message));
         }
         if !made_progress && !executor.park() {
             std::thread::sleep(Duration::from_micros(50));
@@ -2245,45 +2712,38 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             watchdog_state.mark_busy();
         } else {
             watchdog_state.mark_idle();
-        }
-        let message = if active {
-            #[cfg(not(unix))]
-            channel.nonblocking(true)?;
-            let message = channel.poll();
-            #[cfg(not(unix))]
-            channel.nonblocking(false)?;
-            match message {
-                Ok(message) => message,
-                Err(error) => {
-                    if let Some(undrained_error) = latched_undrained_error.take() {
-                        let drain = drain_peer_outstanding_frames(
-                            executor,
-                            channel,
-                            leases,
-                            &mut started,
-                            &mut completion_buf,
-                            &mut grammar_scratch,
-                            watchdog_state,
-                            timeout,
-                        );
-                        return Err(finish_undrained_migration_exit(undrained_error, drain));
-                    }
-                    return Err(error);
-                }
-            }
-        } else {
             idle_since = None;
-            Some(channel.wait(true)?)
+        }
+        let message = match peer_command(
+            channel, active, executor, &mut started, watchdog_state, timeout,
+        ) {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(undrained_error) = latched_undrained_error.take() {
+                    let drain = drain_peer_outstanding_frames(
+                        executor,
+                        channel,
+                        leases,
+                        &mut started,
+                        &mut completion_buf,
+                        &mut grammar_scratch,
+                        watchdog_state,
+                        timeout,
+                    );
+                    return Err(finish_undrained_migration_exit(undrained_error, drain));
+                }
+                return Err(error);
+            }
         };
         let mut progress = message.is_some();
         if let Some((tag, bytes)) = message {
             if tag == DRAIN {
                 watchdog_state.begin_close();
-            } else if tag == SLEEP || tag == WAKE || tag == TUNE {
-                // Sleep backup, level-2 disk reload, and wake-time tuning replay can legitimately
-                // exceed the 150 s step watchdog stall timeout; keep the watchdog idle across
-                // idle VMM and tuning transitions while retaining peer-exit and active-step stall
-                // detection.
+            } else if tag == SLEEP || tag == WAKE || tag == TUNE || tag == RESIZE_KV {
+                // Sleep backup, level-2 disk reload, live VMM KV resize, and wake-time tuning
+                // replay can legitimately exceed the 150 s step watchdog stall timeout; keep the
+                // watchdog idle across idle VMM and tuning transitions while retaining peer-exit
+                // and active-step stall detection.
                 watchdog_state.mark_idle();
                 watchdog_state.record_progress();
             } else {
@@ -2359,9 +2819,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         grammar_dma_rows,
                         owned,
                     ) = receive_prepare_with_grammar(channel, executor.manifest(), tag, bytes)?;
-                    let uploads: Vec<_> = owned.iter().map(|upload| Upload {
-                        buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
-                    }).collect();
+                    let uploads = borrowed_uploads(&owned);
                     if executor.validate_submission_step(
                         graph,
                         &uploads,
@@ -2385,7 +2843,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     } else {
                         let payload = identity(fence, graph);
                         channel.send(READY, &payload)?;
-                        prepared_at = Some(Instant::now());
+                        prepared_at = Some(watchdog_state.graph_now());
                     }
                     watchdog_state.record_progress();
                 }
@@ -2410,9 +2868,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     if fence != expected || graph != expected_graph {
                         return Err(invalid("rank commit identity differs"));
                     }
-                    let uploads: Vec<_> = owned.iter().map(|upload| Upload {
-                        buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
-                    }).collect();
+                    let uploads = borrowed_uploads(&owned);
                     let staged_grammar_hint = if executor.manifest().graphs[graph].grammar_delivery
                         && let Some(gd) = &executor.manifest().grammar_delivery
                     {
@@ -2421,6 +2877,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     } else {
                         false
                     };
+                    let frame = PeerFrame::new(fence, graph, executor.manifest(), watchdog_state);
                     let submitted = leases.with_submit_lease(
                         graph,
                         executor,
@@ -2446,7 +2903,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let submitted = submitted?;
                     debug_assert_eq!(submitted, Some(fence));
-                    started.push_back(Instant::now());
+                    started.push_back(frame);
                     watchdog_state.record_progress();
                     if let Some(error) = latched_undrained_error.take() {
                         // Frame `fence` was already committed by rank zero before it observed our
@@ -2571,6 +3028,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let reply = match controller.wake() {
                         Ok(outcome) => {
+                            if let Some(grammar) = executor.manifest().grammar_delivery.as_ref() {
+                                grammar.controller.invalidate_device_caches();
+                            }
                             wake_tuning_state = WakeTuningState::Ready;
                             let mut out = Vec::with_capacity(9);
                             out.push(REPLY_OK);
@@ -2583,6 +3043,75 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         Err(err) => return Err(err),
                     };
                     channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
+                RESIZE_KV => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank KV resize arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid("rank KV resize arrived with outstanding frames"));
+                    }
+                    let (&op, rest) = bytes
+                        .split_first()
+                        .ok_or_else(|| invalid("empty rank KV resize payload"))?;
+                    match op {
+                        RESIZE_KV_OP_QUERY => {
+                            Reader(rest).end()?;
+                            let geom = sleep_controller
+                                .and_then(|controller| controller.cache_capacity_geometry());
+                            let reply = encode_cache_capacity_geometry_reply(geom);
+                            channel.send(RESIZED_KV, &reply)?;
+                        }
+                        RESIZE_KV_OP_ALIGN => {
+                            let target_pages = decode_resize_kv_target(rest)?;
+                            let reply = match sleep_controller {
+                                None => encode_recoverable_error(&Error::admission(
+                                    AdmissionError::Feature,
+                                    "peer rank has no VMM sleep controller",
+                                )),
+                                Some(controller) => match controller
+                                    .align_cache_capacity_pages(target_pages)
+                                    .and_then(|aligned| {
+                                        controller
+                                            .cache_capacity_bytes_at_pages(aligned)
+                                            .map(|bytes| (aligned, bytes))
+                                    }) {
+                                    Ok((aligned, bytes)) => {
+                                        encode_cache_capacity_align_reply(aligned, bytes)
+                                    }
+                                    Err(err) if matches!(err, Error::Admission(_)) => {
+                                        encode_recoverable_error(&err)
+                                    }
+                                    Err(err) => return Err(err),
+                                },
+                            };
+                            channel.send(RESIZED_KV, &reply)?;
+                        }
+                        RESIZE_KV_OP_EXECUTE => {
+                            let target_pages = decode_resize_kv_target(rest)?;
+                            let reply = match sleep_controller {
+                                None => encode_recoverable_error(&Error::admission(
+                                    AdmissionError::Feature,
+                                    "peer rank has no VMM sleep controller",
+                                )),
+                                Some(controller) => {
+                                    executor.synchronize_idle()?;
+                                    match controller.resize_device_kv(target_pages) {
+                                        Ok(outcome) => encode_cache_resize_outcome_reply(outcome),
+                                        Err(err) if matches!(err, Error::Admission(_)) => {
+                                            encode_recoverable_error(&err)
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                            };
+                            channel.send(RESIZED_KV, &reply)?;
+                        }
+                        _ => return Err(invalid("invalid rank KV resize operation")),
+                    }
                     watchdog_state.record_progress();
                 }
                 TUNE => {
@@ -2711,11 +3240,31 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some(completed) = executor.poll()? {
             progress = true;
             leases.release_through(completed.fence);
-            started.pop_front();
+            finish_peer_frame(&mut started, watchdog_state);
+            // Another peer may have withheld READY until its head released an offload lease.
+            if latched_undrained_error.is_none() && prepared_at.is_some() {
+                prepared_at = Some(watchdog_state.graph_now());
+            }
             wire::completion_into(&completed, &mut completion_buf);
             wire::append_output_digests(&mut completion_buf, &completed.outputs);
             channel.send(COMPLETE, &completion_buf)?;
             watchdog_state.record_progress();
+        } else if let Some(frame) = started.front_mut() {
+            let now = watchdog_state.graph_now();
+            frame.progress.observe_local(now, timeout, watchdog_state);
+            if frame.progress.deadline.expired(now, timeout) {
+                return Err(invalid(frame.progress.deadline.format_peer_deadline_error(
+                    "rank graph completion deadline expired",
+                    frame.fence,
+                    frame.graph,
+                    now,
+                )));
+            }
+            if latched_undrained_error.is_none()
+                && let Some((_, sequence)) = frame.progress.report(now, timeout)
+            {
+                channel.send(DISK_PROGRESS, &progress_packet(frame.fence, frame.graph, sequence))?;
+            }
         }
         if latched_undrained_error.is_none()
             && peer_migration_active(migration_started, executor)
@@ -2732,6 +3281,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     // `READY` was already sent for `prepared`; keep the loop alive until rank zero
                     // sends `COMMIT` (which we must launch and drain) or `DRAIN`/EOF/timeout.
                     latched_undrained_error = Some(error);
+                    if prepared_at.is_some() {
+                        prepared_at = Some(watchdog_state.graph_now());
+                    }
                 } else {
                     // No `READY` is outstanding, so rank zero cannot commit `prepared`; drain
                     // frames already submitted and exit without accepting further steps.
@@ -2759,12 +3311,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             if let Some((fence, graph, _, _, _, _)) = prepared.as_ref() {
                 let payload = identity(*fence, *graph);
                 channel.send(READY, &payload)?;
-                prepared_at = Some(Instant::now());
+                prepared_at = Some(watchdog_state.graph_now());
                 watchdog_state.record_progress();
             }
             ready_pending = false;
         }
-        if prepared_at.is_some_and(|time| time.elapsed() > timeout) {
+        if (started.is_empty() || latched_undrained_error.is_some())
+            && prepared_at.is_some_and(|time| watchdog_state.graph_now().saturating_duration_since(time) > timeout)
+        {
             if let Some(error) = latched_undrained_error.take() {
                 let drain = drain_peer_outstanding_frames(
                     executor,
@@ -2780,9 +3334,6 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             }
             return Err(invalid("rank commit deadline expired after preparation"));
         }
-        if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired"));
-        }
         if latched_undrained_error.is_none()
             && migration_started.is_some_and(|time| time.elapsed() > timeout)
         {
@@ -2793,6 +3344,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             watchdog_state.record_progress();
             if prepared.is_some() && !ready_pending {
                 latched_undrained_error = Some(error);
+                if prepared_at.is_some() {
+                    prepared_at = Some(watchdog_state.graph_now());
+                }
             } else {
                 let drain = drain_peer_outstanding_frames(
                     executor,
@@ -2829,7 +3383,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                 #[cfg(unix)]
                 {
                     if let Some(at) = prepared_at {
-                        let remaining = timeout.saturating_sub(at.elapsed());
+                        let remaining = timeout.saturating_sub(
+                            watchdog_state.graph_now().saturating_duration_since(at),
+                        );
                         if remaining.is_zero() {
                             if let Some(error) = latched_undrained_error.take() {
                                 return Err(error);
@@ -2986,7 +3542,7 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
     // guarantees executor always drops before leases on return, error, or unwind.
     let mut leases = leases;
     let mut executor = executor;
-    let watchdog_state = Arc::new(WatchdogState::new());
+    let watchdog_state = Arc::new(WatchdogState::for_ranks([executor.manifest()]));
     let mut watchdog: Option<RankWedgeWatchdog> = None;
     let result = (|| -> Result<()> {
         if world < 2 || !(1..world).contains(&rank) {

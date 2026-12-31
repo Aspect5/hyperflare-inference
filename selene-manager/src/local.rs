@@ -64,6 +64,8 @@ pub struct Local {
     /// Identifies this set of region files. It changes exactly when the files are recreated, so
     /// a process that registered the old files can tell the new ones are different.
     regions_generation: u64,
+    /// Whether this startup reused existing shared-memory region files.
+    reused_regions: bool,
     /// Processes of the previous run that may still access the reused regions.
     prior: Option<Prior>,
     /// True while `prior` holds the regions; the pool reads it to refuse claims distinctly.
@@ -119,6 +121,11 @@ fn step_error(step: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{step} {}: {error}", path.display()))
 }
 
+fn flock_exclusive_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is a live open file descriptor owned by the caller.
+    retry_interrupted(|| unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) })
+}
+
 /// Keep one manager per pool name on this host, independently of its region namespace.
 pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
@@ -146,17 +153,19 @@ pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
     if unsafe { libc::fchmod(lock.as_raw_fd(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        let mut holder = String::new();
-        lock.read_to_string(&mut holder)?;
-        return Err(io::Error::new(
-            error.kind(),
-            format!(
-                "pool '{name}' is already in use by {}: {error}",
-                holder.trim()
-            ),
-        ));
+    if let Err(error) = flock_exclusive_nonblocking(lock.as_raw_fd()) {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            let mut holder = String::new();
+            let _ = lock.read_to_string(&mut holder);
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "pool '{name}' is already in use by {}: {error}",
+                    holder.trim()
+                ),
+            ));
+        }
+        return Err(step_error("lock", &path, error));
     }
     lock.set_len(0)?;
     writeln!(lock, "pid {} at {}", std::process::id(), socket.display())?;
@@ -191,15 +200,51 @@ impl Local {
     /// configured sizes (same files, inodes and offsets), else creates fresh, preallocated
     /// ones under a new generation.
     pub fn open(instance: &str, arena_bytes: usize, staging_bytes: usize) -> Result<Self> {
-        let pid_ns = PidNamespace::current()?;
-        Self::open_with_pid_ns(instance, arena_bytes, staging_bytes, pid_ns)
+        let mut notices = Vec::new();
+        let result = Self::open_collecting_notices(instance, arena_bytes, staging_bytes, &mut notices);
+        for notice in notices {
+            eprintln!("{notice}");
+        }
+        result
     }
 
+    pub(crate) fn open_collecting_notices(
+        instance: &str,
+        arena_bytes: usize,
+        staging_bytes: usize,
+        notices: &mut Vec<String>,
+    ) -> Result<Self> {
+        let pid_ns = PidNamespace::current()?;
+        Self::open_with_pid_ns_and_notices(instance, arena_bytes, staging_bytes, pid_ns, notices)
+    }
+
+    #[cfg(test)]
     fn open_with_pid_ns(
         instance: &str,
         arena_bytes: usize,
         staging_bytes: usize,
         pid_ns: PidNamespace,
+    ) -> Result<Self> {
+        let mut notices = Vec::new();
+        let result = Self::open_with_pid_ns_and_notices(
+            instance,
+            arena_bytes,
+            staging_bytes,
+            pid_ns,
+            &mut notices,
+        );
+        for notice in notices {
+            eprintln!("{notice}");
+        }
+        result
+    }
+
+    fn open_with_pid_ns_and_notices(
+        instance: &str,
+        arena_bytes: usize,
+        staging_bytes: usize,
+        pid_ns: PidNamespace,
+        notices: &mut Vec<String>,
     ) -> Result<Self> {
         let started = Instant::now();
         validate_instance(instance)?;
@@ -230,12 +275,14 @@ impl Local {
         if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("instance '{instance}' is already in use: {error}"),
-            ));
+        if let Err(error) = flock_exclusive_nonblocking(lock.as_raw_fd()) {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("instance '{instance}' is already in use: {error}"),
+                ));
+            }
+            return Err(step_error("lock", &lock_path, error));
         }
 
         for name in [
@@ -251,7 +298,9 @@ impl Local {
         let reclaimed = reclaim_stale(&directory)
             .map_err(|error| step_error("reclaim in", &directory, error))?;
         if reclaimed > 0 {
-            eprintln!("selene: reclaimed stale instance '{instance}' ({reclaimed} files)");
+            notices.push(format!(
+                "selene: reclaimed stale instance '{instance}' ({reclaimed} files)"
+            ));
         }
 
         let arena_size = region_size_of(ARENA_FILE, arena_bytes)?;
@@ -270,10 +319,10 @@ impl Local {
                     let _ = fs::remove_file(directory.join(name));
                 }
                 if existed {
-                    eprintln!(
+                    notices.push(format!(
                         "selene: instance '{instance}' recreated its shared regions ({reason}); \
                          running instances must restart to use the pool"
-                    );
+                    ));
                 }
                 None
             }
@@ -297,14 +346,16 @@ impl Local {
         let arena = Arena::open(&arena_path, arena_size)?;
         let staging = Arena::open(&staging_path, staging_size)?;
         if reused.is_some() {
-            eprintln!(
+            notices.push(format!(
                 "selene: instance '{instance}' reused its shared regions (generation \
                  {regions_generation:016x})"
-            );
+            ));
         }
         let prior = if reused.is_some() {
-            Prior::read_with_pid_ns(&directory, &arena, &staging, instance, started, pid_ns)
-                .map_err(|error| step_error("read previous holders in", &directory, error))?
+            Prior::read_with_pid_ns_and_notices(
+                &directory, &arena, &staging, instance, started, pid_ns, notices,
+            )
+            .map_err(|error| step_error("read previous holders in", &directory, error))?
         } else {
             None
         };
@@ -328,6 +379,7 @@ impl Local {
             holders: HashMap::new(),
             pid_zero_holders: HashMap::new(),
             regions_generation,
+            reused_regions: reused.is_some(),
             held: Arc::new(std::sync::atomic::AtomicBool::new(prior.is_some())),
             prior,
         };
@@ -339,6 +391,11 @@ impl Local {
     /// process that mapped and registered them can keep using them.
     pub fn regions_generation(&self) -> u64 {
         self.regions_generation
+    }
+
+    /// True when startup reused existing shared-memory region files instead of creating fresh ones.
+    pub fn reused_regions(&self) -> bool {
+        self.reused_regions
     }
 
     /// The flag that is true while the regions are held for the previous run.
@@ -1258,15 +1315,16 @@ fn parse_holder_row(line: &str) -> Result<ParsedHolderRow> {
 impl Prior {
     /// The processes the last run recorded that are still live (or cannot be proved exited in
     /// this PID namespace). `None` when there are none, so nothing needs holding.
-    fn read_with_pid_ns(
+    fn read_with_pid_ns_and_notices(
         directory: &Path,
         arena: &Arena,
         staging: &Arena,
         instance: &str,
         started: Instant,
         current_pid_ns: PidNamespace,
+        notices: &mut Vec<String>,
     ) -> Result<Option<Self>> {
-        Self::read_with_hooks(
+        Self::read_with_hooks_and_notices(
             directory,
             arena,
             staging,
@@ -1275,9 +1333,11 @@ impl Prior {
             current_pid_ns,
             watch_pid,
             process_start,
+            notices,
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn read_with_hooks(
         directory: &Path,
@@ -1286,8 +1346,38 @@ impl Prior {
         instance: &str,
         started: Instant,
         current_pid_ns: PidNamespace,
+        watch_fn: impl FnMut(u32) -> (Option<OwnedFd>, bool),
+        read_start: impl FnMut(u32) -> Option<u64>,
+    ) -> Result<Option<Self>> {
+        let mut notices = Vec::new();
+        let result = Self::read_with_hooks_and_notices(
+            directory,
+            arena,
+            staging,
+            instance,
+            started,
+            current_pid_ns,
+            watch_fn,
+            read_start,
+            &mut notices,
+        );
+        for notice in notices {
+            eprintln!("{notice}");
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_with_hooks_and_notices(
+        directory: &Path,
+        arena: &Arena,
+        staging: &Arena,
+        instance: &str,
+        started: Instant,
+        current_pid_ns: PidNamespace,
         mut watch_fn: impl FnMut(u32) -> (Option<OwnedFd>, bool),
         mut read_start: impl FnMut(u32) -> Option<u64>,
+        notices: &mut Vec<String>,
     ) -> Result<Option<Self>> {
         let text = match fs::read_to_string(directory.join(HOLDERS_FILE)) {
             Ok(text) => text,
@@ -1394,14 +1484,14 @@ impl Prior {
             .iter()
             .filter(|o| o.pid_ns.is_some() || !holders.contains_key(&o.pid))
             .count();
-        eprintln!(
+        notices.push(format!(
             "selene: instance '{instance}' holds its shared regions for {} previous-run \
              process(es) (visible pids {pids:?}, {} cross-namespace/legacy, {} pid-zero holders held at most {} s)",
             holders.len() + opaque_only + pid_zero_holders.len(),
             opaque_holders.len(),
             pid_zero_holders.len(),
             PID_ZERO_HOLD.as_secs()
-        );
+        ));
         let mut extents = arena.reserve_all();
         extents.extend(staging.reserve_all());
         Ok(Some(Self {
@@ -2569,5 +2659,43 @@ mod tests {
         create_private_directory(&created).unwrap();
         let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn flock_exclusive_nonblocking_reports_contention_and_releases_on_drop() {
+        // Verify real non-blocking flock contention returns WouldBlock while a lock is held
+        // and succeeds once the holder releases it.
+        let name = instance("flock-eintr");
+        let (local, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let path = local.directory().join("probe.lock");
+        let first = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        flock_exclusive_nonblocking(first.as_raw_fd()).unwrap();
+
+        let second = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let contended = flock_exclusive_nonblocking(second.as_raw_fd()).unwrap_err();
+        assert_eq!(contended.kind(), io::ErrorKind::WouldBlock);
+
+        drop(first);
+        // Retry briefly on WouldBlock so a parallel test's fork/execve window
+        // holding a transient CLOEXEC copy of `first` cannot flake the re-lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match flock_exclusive_nonblocking(second.as_raw_fd()) {
+                Ok(()) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("failed to re-acquire lock after drop: {error}"),
+            }
+        }
     }
 }

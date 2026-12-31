@@ -10,6 +10,8 @@ mod config;
 pub(crate) mod continuations;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
+mod embeddings;
+pub(crate) mod encode_runtime;
 pub mod grpc;
 mod http;
 mod images;
@@ -20,12 +22,15 @@ pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
 mod observation;
+pub(crate) mod prefill_client;
+pub(crate) mod prefill_grpc;
 mod process;
 pub(crate) mod output;
 mod logprobs;
 mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
+mod rerank;
 mod responses;
 mod runtime;
 mod stops;
@@ -33,6 +38,7 @@ mod audio;
 mod tokenize;
 mod videos;
 mod websocket;
+mod zero_kv_sleep;
 #[cfg(feature = "runtime-core")]
 mod session;
 #[cfg(feature = "runtime-core")]
@@ -46,12 +52,21 @@ pub use diffusion_runtime::{
     DecodedAudio, DecodedImage, DecodedVideo, DiffusionEvent, DiffusionGeneration,
     DiffusionRequest, DiffusionRuntime,
 };
+pub use encode_runtime::{
+    EncodeBucket, EncodeCatalog, EncodeItem, EncodeOutputPort, EncodeOutputSelection,
+    EncodeRequest, EncodeResponse, EncodeRuntime, EncodeTicket,
+};
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
-pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+pub use prefill_client::HandoffPolicy;
+pub use runtime::{
+    CacheCapacityTarget, Generation, GenerationEvent, HandoffPut, HandoffStored, ModelRuntime,
+    OffloadScopeMeta, PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, WakeReport,
+};
 pub use crate::execution::{
-    CacheEvictionReport, CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot,
-    SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
+    CacheEvictionReport, CacheResetReport, DEFAULT_PROGRESSIVE_CHUNK_BYTES, IdleSleepLevel,
+    PersistentWorkerSnapshot, ProgressivePromotionStatus, PromotionStepOutcome, SleepController,
+    SleepLevel, SleepOutcome, SleepStatus, WakeMode, WakeOutcome, WorkerState,
 };
 
 /// Read-only JSON payload served by `GET /v1/worker`.
@@ -141,8 +156,8 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     pub frontend_workers: usize,
     pub max_body_bytes: usize,
-    /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
-    /// are unauthenticated.
+    /// Serving key accepted via `Authorization: Bearer` or `x-api-key` on every
+    /// authenticated route. `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
     pub api_key: Option<String>,
     /// Exact browser origins (`http://host[:port]` or `https://host[:port]`) allowed
     /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
@@ -171,6 +186,14 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Optional disaggregated Prefill server URLs sharing the same centralized Selene pool.
+    pub prefill_servers: Vec<String>,
+    /// Decode-side fallback behavior when a disaggregated Prefill RPC or Selene claim fails.
+    pub prefill_handoff_policy: HandoffPolicy,
+    /// Bounded Selene DRAM handoff lease requested by Decode (milliseconds; 0 uses default 30_000).
+    pub prefill_handoff_lease_ms: u32,
+    /// Optional bearer token sent to `--prefill-server` endpoints when Prefill requires an API key.
+    pub prefill_api_key: Option<String>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -194,6 +217,10 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            prefill_servers: Vec::new(),
+            prefill_handoff_policy: HandoffPolicy::Fallback,
+            prefill_handoff_lease_ms: flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            prefill_api_key: None,
         }
     }
 }
@@ -204,6 +231,19 @@ pub(crate) enum ServingRuntime {
         grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
     },
     Diffusion(Arc<DiffusionRuntime>),
+    Encode(Arc<EncodeRuntime>),
+}
+
+/// Diffusion-only runtimes sleep through host-RAM VMM backups only; Host-VMM chunked backing and
+/// progressive promotion are wired through the text `ModelRuntime` worker idle boundaries.
+fn reject_diffusion_host_vmm_backing(host_vmm_chunk_bytes: Option<usize>) -> Result<()> {
+    if host_vmm_chunk_bytes.is_some() {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "Host-VMM sleep backing is not supported for diffusion-only runtimes",
+        ));
+    }
+    Ok(())
 }
 
 impl ServingRuntime {
@@ -211,7 +251,14 @@ impl ServingRuntime {
     pub(crate) fn as_text(&self) -> Option<&Arc<ModelRuntime>> {
         match self {
             Self::Text { model, .. } => Some(model),
-            Self::Diffusion(_) => None,
+            Self::Diffusion(_) | Self::Encode(_) => None,
+        }
+    }
+
+    pub(crate) fn encode_runtime(&self) -> Option<&Arc<EncodeRuntime>> {
+        match self {
+            Self::Encode(runtime) => Some(runtime),
+            Self::Text { .. } | Self::Diffusion(_) => None,
         }
     }
 
@@ -219,6 +266,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.config(),
             Self::Diffusion(diffusion) => diffusion.config(),
+            Self::Encode(encode) => encode.config(),
         }
     }
 
@@ -226,6 +274,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.healthy(),
             Self::Diffusion(diffusion) => diffusion.healthy(),
+            Self::Encode(encode) => encode.healthy(),
         }
     }
 
@@ -233,6 +282,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.metrics(),
             Self::Diffusion(diffusion) => diffusion.metrics(),
+            Self::Encode(encode) => encode.metrics(),
         }
     }
 
@@ -240,6 +290,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.metrics_handle(),
             Self::Diffusion(diffusion) => diffusion.metrics_handle(),
+            Self::Encode(encode) => encode.metrics().clone(),
         }
     }
 
@@ -247,6 +298,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.persistent_worker_snapshot(),
             Self::Diffusion(diffusion) => diffusion.persistent_worker_snapshot(),
+            Self::Encode(encode) => encode.persistent_worker_snapshot(),
         }
     }
 
@@ -258,13 +310,14 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.attach_async_transfers(channels),
             Self::Diffusion(diffusion) => diffusion.attach_async_transfers(channels),
+            Self::Encode(encode) => encode.attach_async_transfers(channels),
         }
     }
 
     fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         match self {
             Self::Text { model, .. } => model.input_store(),
-            Self::Diffusion(_) => None,
+            Self::Diffusion(_) | Self::Encode(_) => None,
         }
     }
 
@@ -272,6 +325,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.diffusion_catalog(),
             Self::Diffusion(diffusion) => Some(diffusion.catalog()),
+            Self::Encode(_) => None,
         }
     }
 
@@ -279,6 +333,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.request_stop(),
             Self::Diffusion(diffusion) => diffusion.request_stop(),
+            Self::Encode(encode) => encode.request_stop(),
         }
     }
 
@@ -286,6 +341,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.wait(timeout),
             Self::Diffusion(diffusion) => diffusion.wait(timeout),
+            Self::Encode(encode) => encode.wait(timeout),
         }
     }
 
@@ -293,6 +349,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.close(),
             Self::Diffusion(diffusion) => diffusion.close(),
+            Self::Encode(encode) => encode.close(),
         }
     }
 
@@ -300,6 +357,21 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.attach_sleep_controller(controller),
             Self::Diffusion(diffusion) => diffusion.attach_sleep_controller(controller),
+            Self::Encode(encode) => encode.attach_sleep_controller(controller),
+        }
+    }
+
+    fn healthy_sleep_snapshot(&self) -> Option<runtime::SleepRuntimeState> {
+        match self {
+            Self::Text { model, .. } => model.healthy_sleep_snapshot(),
+            Self::Diffusion(diffusion) => diffusion.healthy().then(|| runtime::SleepRuntimeState {
+                sleep: diffusion.sleep_status(),
+                ..Default::default()
+            }),
+            Self::Encode(encode) => encode.healthy().then(|| runtime::SleepRuntimeState {
+                sleep: encode.sleep_status(),
+                ..Default::default()
+            }),
         }
     }
 
@@ -307,6 +379,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep_status(),
             Self::Diffusion(diffusion) => diffusion.sleep_status(),
+            Self::Encode(encode) => encode.sleep_status(),
         }
     }
 
@@ -314,6 +387,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep_or_transitioning(),
             Self::Diffusion(diffusion) => diffusion.sleep_or_transitioning(),
+            Self::Encode(encode) => encode.sleep_or_transitioning(),
         }
     }
 
@@ -321,6 +395,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.has_sleep_controller(),
             Self::Diffusion(diffusion) => diffusion.has_sleep_controller(),
+            Self::Encode(encode) => encode.has_sleep_controller(),
         }
     }
 
@@ -328,20 +403,57 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.default_sleep_level(),
             Self::Diffusion(diffusion) => diffusion.default_sleep_level(),
+            Self::Encode(encode) => encode.default_sleep_level(),
         }
     }
 
-    fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
+    fn validate_sleep(
+        &self,
+        level: SleepLevel,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<()> {
         match self {
-            Self::Text { model, .. } => model.validate_sleep(level),
-            Self::Diffusion(diffusion) => diffusion.validate_sleep(level),
+            Self::Text { model, .. } => model.validate_sleep_with_backing(level, host_vmm_chunk_bytes),
+            Self::Diffusion(diffusion) => {
+                reject_diffusion_host_vmm_backing(host_vmm_chunk_bytes)?;
+                diffusion.validate_sleep(level)
+            }
+            Self::Encode(encode) => {
+                if host_vmm_chunk_bytes.is_some() {
+                    return Err(Error::admission(
+                        AdmissionError::Feature,
+                        "host_vmm sleep backing is not supported for encode-only runtimes",
+                    ));
+                }
+                encode.validate_sleep(level)
+            }
         }
     }
 
-    fn sleep(&self, level: SleepLevel, timeout: Duration) -> Result<SleepReport> {
+    fn sleep(
+        &self,
+        level: SleepLevel,
+        timeout: Duration,
+        host_vmm_chunk_bytes: Option<usize>,
+        warm_index: Option<bool>,
+    ) -> Result<SleepReport> {
         match self {
-            Self::Text { model, .. } => model.sleep(level, timeout),
-            Self::Diffusion(diffusion) => diffusion.sleep(level, timeout),
+            Self::Text { model, .. } => {
+                model.request_sleep(level, timeout, host_vmm_chunk_bytes, warm_index)
+            }
+            Self::Diffusion(diffusion) => {
+                reject_diffusion_host_vmm_backing(host_vmm_chunk_bytes)?;
+                diffusion.sleep(level, timeout)
+            }
+            Self::Encode(encode) => {
+                if host_vmm_chunk_bytes.is_some() {
+                    return Err(Error::admission(
+                        AdmissionError::Feature,
+                        "host_vmm sleep backing is not supported for encode-only runtimes",
+                    ));
+                }
+                encode.sleep(level, timeout)
+            }
         }
     }
 
@@ -357,22 +469,67 @@ impl ServingRuntime {
                 Ok(())
             }
             Self::Diffusion(diffusion) => diffusion.validate_wake(),
+            Self::Encode(encode) => encode.validate_wake(),
         }
     }
 
-    fn wake_up(&self) -> Result<WakeReport> {
+    fn cancel_cache_resize(&self) {
+        if let Self::Text { model, .. } = self {
+            model.cancel_cache_resize();
+        }
+    }
+
+    fn cache_capacity_status(&self) -> crate::execution::CacheCapacityStatus {
         match self {
-            Self::Text { model, .. } => model.wake_up(),
-            Self::Diffusion(diffusion) => diffusion.wake_up(),
+            Self::Text { model, .. } => model.cache_capacity_status(),
+            Self::Diffusion(_) | Self::Encode(_) => crate::execution::CacheCapacityStatus::default(),
+        }
+    }
+
+    fn resize_kv_cache(
+        &self,
+        target: runtime::CacheCapacityTarget,
+        timeout: Duration,
+    ) -> Result<crate::execution::CacheResizeOutcome> {
+        match self {
+            Self::Text { model, .. } => model.resize_kv_cache(target, timeout),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "live KV cache resizing is not supported for diffusion-only runtimes",
+            )),
+            Self::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "live KV cache resizing is not supported for stateless encode runtimes",
+            )),
+        }
+    }
+
+    fn wake_up(&self, mode: WakeMode) -> Result<WakeReport> {
+        match self {
+            Self::Text { model, .. } => model.wake_up_with_mode(mode),
+            Self::Diffusion(diffusion) => match mode {
+                WakeMode::Blocking => diffusion.wake_up(),
+                WakeMode::ProgressiveHostVmm { .. } => Err(Error::admission(
+                    AdmissionError::Feature,
+                    "progressive wake is not supported for diffusion-only runtimes",
+                )),
+            },
+            Self::Encode(encode) => match mode {
+                WakeMode::Blocking => encode.wake_up(),
+                WakeMode::ProgressiveHostVmm { .. } => Err(Error::admission(
+                    AdmissionError::Feature,
+                    "progressive wake is not supported for encode-only runtimes",
+                )),
+            },
         }
     }
 
     fn reset_cache(&self) -> Result<CacheResetReport> {
         match self {
             Self::Text { model, .. } => model.reset_cache(),
-            Self::Diffusion(_) => Err(Error::admission(
+            Self::Diffusion(_) | Self::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
-                "prefix cache reset is not supported for diffusion-only runtimes",
+                "prefix cache reset is not supported for zero-KV runtimes",
             )),
         }
     }
@@ -424,6 +581,7 @@ pub(crate) struct HttpState {
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
     chat_prefixes: Mutex<http::ChatPrefixCache>,
+    pub(crate) prefill_pool: std::sync::OnceLock<Arc<prefill_client::PrefillPool>>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -679,7 +837,9 @@ impl HttpState {
     fn text_runtime(
         &self,
     ) -> std::result::Result<(&Arc<ModelRuntime>, &Arc<crate::grammar::GrammarCompiler>), Error> {
-        if !self.capabilities.produces(crate::model::Modality::Text) {
+        if !self.capabilities.produces(crate::model::Modality::Text)
+            || self.capabilities.is_dedicated_audio_transcription()
+        {
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "text generation is not supported by this model core",
@@ -690,12 +850,12 @@ impl HttpState {
                 model,
                 grammar: Some(grammar),
             } => Ok((model, grammar)),
-            ServingRuntime::Text { grammar: None, .. } | ServingRuntime::Diffusion(_) => {
-                Err(Error::admission(
-                    AdmissionError::Feature,
-                    "text generation is not supported by this model core",
-                ))
-            }
+            ServingRuntime::Text { grammar: None, .. }
+            | ServingRuntime::Diffusion(_)
+            | ServingRuntime::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "text generation is not supported by this model core",
+            )),
         }
     }
 
@@ -709,7 +869,7 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text { .. } => Err(Error::admission(
+            ServingRuntime::Text { .. } | ServingRuntime::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "image generation is not supported by this model core",
             )),
@@ -740,6 +900,10 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(requests),
             ServingRuntime::Text { model, .. } => model.generate_diffusion(requests),
+            ServingRuntime::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "image generation is not supported by this model core",
+            )),
         }
     }
 
@@ -753,7 +917,7 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text { .. } => Err(Error::admission(
+            ServingRuntime::Text { .. } | ServingRuntime::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "video generation is not supported by this model core",
             )),
@@ -768,11 +932,56 @@ impl HttpState {
         let mut gens = match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
             ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+            ServingRuntime::Encode(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "video generation is not supported by this model core",
+                ));
+            }
         };
         gens.pop().ok_or_else(|| {
             Error::execution(
                 ExecutionError::Worker,
                 "diffusion runtime returned no generation handle for video request",
+            )
+        })
+    }
+
+    fn supports_audio_diffusion(&self) -> std::result::Result<(), Error> {
+        if self.capabilities.default_diffusion_audio_output().is_some()
+            && self
+                .runtime
+                .diffusion_catalog()
+                .is_some_and(|catalog| catalog.has_audio_variants())
+        {
+            Ok(())
+        } else {
+            Err(Error::admission(
+                AdmissionError::Feature,
+                "diffusion audio generation is not supported by this model core",
+            ))
+        }
+    }
+
+    fn generate_audio_diffusion(
+        &self,
+        request: DiffusionRequest,
+    ) -> std::result::Result<DiffusionGeneration, Error> {
+        self.supports_audio_diffusion()?;
+        let mut gens = match &self.runtime {
+            ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
+            ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+            ServingRuntime::Encode(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "diffusion audio generation is not supported by this model core",
+                ));
+            }
+        };
+        gens.pop().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Worker,
+                "diffusion runtime returned no generation handle for audio request",
             )
         })
     }
@@ -919,6 +1128,19 @@ impl From<&str> for StartFailure {
         Error::from(message).into()
     }
 }
+
+pub(super) fn validate_encode_http_capabilities(
+    encode_only: bool,
+    capabilities: &crate::model::CoreCapabilities,
+) -> Result<()> {
+    if encode_only && !capabilities.serves_embeddings() && !capabilities.serves_rerank() {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "encode-only HTTP server requires an EMBEDDING_F32 output or scalar (S=1) SCORE_F32 output",
+        ));
+    }
+    Ok(())
+}
 impl Server {
     /// # Safety
     /// The caller owns stable, exclusive prepared resources until close confirms
@@ -964,17 +1186,24 @@ impl Server {
             return Err("invalid HTTP admission limits".into());
         }
         let manifest_has_diffusion = manifest.graphs.iter().any(|g| g.kind.is_diffusion());
+        let manifest_has_encode = manifest.graphs.iter().any(|g| g.kind.is_encode());
         let manifest_has_text = manifest.graphs.iter().any(|g| g.kind.is_text_forward());
         let has_diffusion = model.contract.has_diffusion();
+        let has_encode = model.contract.has_encode();
         let has_text = model.contract.has_text();
-        if manifest_has_diffusion != has_diffusion || manifest_has_text != has_text {
+        if manifest_has_diffusion != has_diffusion
+            || manifest_has_encode != has_encode
+            || manifest_has_text != has_text
+        {
             return Err(
                 "execution manifest graph families must match prepared contract modalities".into(),
             );
         }
-        let diffusion_only = has_diffusion && !has_text;
+        let diffusion_only = has_diffusion && !has_text && !has_encode;
+        let encode_only = has_encode && !has_text && !has_diffusion;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        validate_encode_http_capabilities(encode_only, &capabilities)?;
         let images = probe_video_input_capabilities(
             &mut capabilities,
             images,
@@ -1036,18 +1265,46 @@ impl Server {
             None
         };
         config.validate_thinking_budget(&frontend, &model)?;
-        let ingress_capacity = config
+        let base_ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
             .ok_or("HTTP request capacity overflows")?;
+        let ingress_capacity = if config.prefill_servers.is_empty() {
+            base_ingress_capacity
+        } else {
+            base_ingress_capacity
+                .checked_add(prefill_client::handoff_slot_budget(model.limits.max_active))
+                .ok_or("HTTP request capacity overflows")?
+        };
         let max_encode_threads = config
             .frontend_workers
             .min(frontend.max_encode_threads());
+        let frontend = if capabilities.transcription.is_some()
+            && let Some(tf) = model.contract.frontend.transcription.as_ref()
+        {
+            frontend.with_transcription_templates(
+                (!tf.prompt_template.is_empty()).then_some(tf.prompt_template.as_str()),
+                (!tf.translation_prompt_template.is_empty())
+                    .then_some(tf.translation_prompt_template.as_str()),
+            )?
+        } else {
+            frontend
+        };
         let frontend = Arc::new(frontend.with_max_encode_threads(max_encode_threads));
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
         // native worker and reports uncertain drain through StartFailure or close.
-        let runtime = if diffusion_only {
+        let runtime = if encode_only {
+            let _ = graph_cost_cache;
+            ServingRuntime::Encode(Arc::new(unsafe {
+                EncodeRuntime::start_retaining_drain(
+                    manifest,
+                    model,
+                    config.queue_capacity,
+                    peers,
+                )?
+            }))
+        } else if diffusion_only {
             let _ = graph_cost_cache;
             ServingRuntime::Diffusion(Arc::new(unsafe {
                 DiffusionRuntime::start_retaining_drain(
@@ -1060,11 +1317,13 @@ impl Server {
                 )?
             }))
         } else {
-            let grammar = if capabilities.produces(crate::model::Modality::Text) {
+            let grammar = if capabilities.produces(crate::model::Modality::Text)
+                && !capabilities.is_dedicated_audio_transcription()
+            {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-                Some(Arc::new(crate::grammar::GrammarCompiler::new(
-                    frontend.tokenizer(),
+                Some(Arc::new(crate::grammar::GrammarCompiler::from_normalized(
+                    frontend.shared_tokenizer(),
                     model.contract.vocabulary,
                     &model.eos_token_ids,
                     &delimiters,
@@ -1072,6 +1331,11 @@ impl Server {
             } else {
                 None
             };
+            // Return the temporary vocabulary and trie-building pages before
+            // the executor pins its input and completion frames.
+            if grammar.is_some() {
+                flare_eos::trim_host_heap();
+            }
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,
@@ -1121,7 +1385,10 @@ impl Server {
             allowed_origins,
             videos: video_store,
             voice_store,
-            responses: Arc::new(responses::ResponseStore::default()),
+            responses: Arc::new(
+                responses::ResponseStore::try_default()
+                    .map_err(|message| StartFailure::from(Error::from(message)))?,
+            ),
             continuations,
             served_names: config.served_names.clone(),
             thinking_token_budget: config.thinking_token_budget,
@@ -1140,6 +1407,7 @@ impl Server {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -1171,6 +1439,33 @@ impl Server {
                         tokio::spawn(async move {
                             idle_sleep_loop(idle_state, idle_timeout).await;
                         });
+                    }
+                    if !config.prefill_servers.is_empty() {
+                        let model = match state.text_runtime() {
+                            Ok((model, _)) => Arc::clone(model),
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        };
+                        match prefill_client::PrefillPool::connect(
+                            model,
+                            &config.prefill_servers,
+                            config.prefill_handoff_policy,
+                            config.prefill_handoff_lease_ms,
+                            config.prefill_api_key.clone(),
+                            config.max_body_bytes,
+                        )
+                        .await
+                        {
+                            Ok(pool) => {
+                                let _ = state.prefill_pool.set(Arc::new(pool));
+                            }
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        }
                     }
                     let router = router(state, &config.served_names, config.max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
@@ -1296,6 +1591,10 @@ impl Server {
     pub fn sleep_status(&self) -> SleepStatus {
         self.runtime.sleep_status()
     }
+    /// Live KV cache capacity for `GET /v1/cache/capacity`, sampled without blocking the worker.
+    pub fn cache_capacity_status(&self) -> crate::execution::CacheCapacityStatus {
+        self.runtime.cache_capacity_status()
+    }
     /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
     pub fn reset_cache(&self) -> Result<CacheResetReport> {
         self.runtime.reset_cache()
@@ -1400,6 +1699,7 @@ impl Server {
             // Closing retains admitted permits but permanently prevents resume,
             // before the HTTP worker can observe its shutdown signal.
             self.state.ingress_slots.close();
+            self.runtime.cancel_cache_resize();
             self.state.signal_shutdown();
         }
         if let Some(stop) = control.stop.take() {
@@ -1437,14 +1737,28 @@ impl Drop for Server {
 /// and metrics expose no request content and stay unauthenticated.
 pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
-    let model_catalog = Arc::new(models::ModelCatalog::new(
-        state.runtime.config(),
-        &state.capabilities,
-        served_names,
-        state.thinking_token_budget,
-    ));
+    let scope_state = state.clone();
+    let model_catalog = Arc::new(
+        models::ModelCatalog::new(
+            state.runtime.config(),
+            &state.capabilities,
+            served_names,
+            state.thinking_token_budget,
+        )
+        .with_scope_provider(move || {
+            let (model, _) = scope_state.text_runtime().ok()?;
+            model.pool_scope_info().ok()
+        }),
+    );
+    let mut grpc_routes = tonic::service::Routes::builder();
+    grpc_routes
+        .add_service(grpc::service(state.clone()))
+        .add_service(prefill_grpc::service(state.clone()));
     let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
+        .route("/v1/embeddings", post(embeddings::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -1463,6 +1777,18 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route(
             "/v1/audio/speech",
             post(audio::create_speech)
+                .layer(Extension(model_catalog.clone()))
+                .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio::create_transcription)
+                .layer(Extension(model_catalog.clone()))
+                .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+        )
+        .route(
+            "/v1/audio/translations",
+            post(audio::create_translation)
                 .layer(Extension(model_catalog))
                 .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
         )
@@ -1491,9 +1817,10 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
+        .route("/v1/cache/capacity", get(cache_capacity_handler).post(resize_cache_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
         .with_state(state.clone())
-        .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router())
+        .merge(grpc_routes.routes().into_axum_router())
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let public = Router::new()
         .route("/health", get(health))
@@ -1520,8 +1847,10 @@ async fn health(State(state): State<Arc<HttpState>>) -> Response {
     }
 }
 
-const DEFAULT_SLEEP_TIMEOUT_SECS: u64 = 30;
-const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
+/// Default drain timeout for sleep and KV cache resizing over HTTP and Orbit.
+pub const DEFAULT_SLEEP_TIMEOUT_SECS: u64 = 30;
+/// Maximum drain timeout for sleep and KV cache resizing over HTTP and Orbit.
+pub const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
 pub(super) const CONTROL_MAX_BODY_BYTES: usize = 64 * 1024;
 pub(super) const CONTROL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1562,71 +1891,194 @@ pub(super) async fn read_bounded_body(
     }
 }
 
-#[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct SleepRequestBody {
-    level: Option<u8>,
-    timeout_seconds: Option<u64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedSleepParams {
+    level: SleepLevel,
+    timeout: Duration,
+    host_vmm_chunk_bytes: Option<usize>,
+    warm_index: Option<bool>,
+}
+
+/// Keep the query allowlist, JSON field types and conflict checks in one table per route.
+macro_rules! admin_params {
+    ($query:expr, $body:expr, $($field:ident: $ty:ty => $label:literal),+ $(,)?) => {{
+        #[derive(serde::Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            $($field: Option<$ty>,)+
+        }
+        let mut params = Params::default();
+        for pair in admin_query_pairs($query) {
+            let (key, value) = pair?;
+            match key {
+                $(stringify!($field) => params.$field = Some(parse_query_value($label, value)?),)+
+                other => return Err(format!("unknown query parameter {other:?}")),
+            }
+        }
+        let body: Params = parse_admin_body($body)?;
+        $(params.$field = query_or_body($label, params.$field, body.$field)?;)+
+        params
+    }};
 }
 
 fn parse_sleep_params(
     query: Option<&str>,
     body: &[u8],
-) -> std::result::Result<(SleepLevel, Duration), String> {
-    let mut query_level: Option<u8> = None;
-    let mut query_timeout: Option<u64> = None;
-    if let Some(query) = query {
-        for pair in query.split('&').filter(|s| !s.is_empty()) {
-            let (key, val) = pair
-                .split_once('=')
-                .ok_or_else(|| format!("malformed query parameter {pair:?}"))?;
-            match key {
-                "level" => {
-                    let parsed = val
-                        .parse::<u8>()
-                        .map_err(|_| format!("invalid sleep level {val:?}"))?;
-                    query_level = Some(parsed);
-                }
-                "timeout_seconds" => {
-                    let parsed = val
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid timeout_seconds {val:?}"))?;
-                    query_timeout = Some(parsed);
-                }
-                other => return Err(format!("unknown query parameter {other:?}")),
+) -> std::result::Result<ParsedSleepParams, String> {
+    let params = admin_params!(query, body,
+        level: u8 => "sleep level",
+        timeout_seconds: u64 => "timeout_seconds",
+        backing: String => "backing",
+        chunk_bytes: usize => "chunk_bytes",
+        warm_index: bool => "warm_index",
+    );
+    let level = SleepLevel::from_u8(params.level.unwrap_or(1)).map_err(|e| e.to_string())?;
+    let timeout = admin_timeout(params.timeout_seconds)?;
+    let backing = params.backing.as_deref().unwrap_or("host_ram");
+    let raw_chunk_bytes = params.chunk_bytes;
+    let host_vmm_chunk_bytes = match backing {
+        "host_ram" => {
+            if raw_chunk_bytes.is_some() {
+                return Err("chunk_bytes is only valid when backing=host_vmm".to_owned());
             }
+            None
         }
-    }
-    let body_req: SleepRequestBody = if body.iter().all(u8::is_ascii_whitespace) {
-        SleepRequestBody::default()
-    } else {
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?
+        "host_vmm" => {
+            let chunk_bytes = raw_chunk_bytes.unwrap_or(DEFAULT_PROGRESSIVE_CHUNK_BYTES);
+            crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)
+                .map_err(|err| err.to_string())?;
+            Some(chunk_bytes)
+        }
+        other => {
+            return Err(format!(
+                "invalid sleep backing {other:?}; expected \"host_ram\" or \"host_vmm\""
+            ));
+        }
     };
-    if let (Some(q), Some(b)) = (query_level, body_req.level)
-        && q != b
+    Ok(ParsedSleepParams {
+        level,
+        timeout,
+        host_vmm_chunk_bytes,
+        warm_index: params.warm_index,
+    })
+}
+
+fn parse_wake_params(
+    query: Option<&str>,
+    body: &[u8],
+) -> std::result::Result<WakeMode, String> {
+    if let Some(first) = body.trim_ascii_start().first()
+        && *first != b'{'
     {
-        return Err(format!(
-            "conflicting sleep level between query ({q}) and body ({b})"
-        ));
+        return Err("invalid JSON body: expected an object".to_owned());
     }
-    if let (Some(q), Some(b)) = (query_timeout, body_req.timeout_seconds)
-        && q != b
-    {
-        return Err(format!(
-            "conflicting timeout_seconds between query ({q}) and body ({b})"
-        ));
+    let params = admin_params!(query, body,
+        mode: String => "wake mode",
+        upgrade_chunk_bytes: usize => "upgrade_chunk_bytes",
+    );
+    let mode = params.mode.as_deref().unwrap_or("blocking");
+    let raw_upgrade_chunk_bytes = params.upgrade_chunk_bytes;
+    match mode {
+        "blocking" => {
+            if raw_upgrade_chunk_bytes.is_some() {
+                return Err("upgrade_chunk_bytes is only valid when mode=progressive".to_owned());
+            }
+            Ok(WakeMode::Blocking)
+        }
+        "progressive" => {
+            let upgrade_chunk_bytes =
+                raw_upgrade_chunk_bytes.unwrap_or(DEFAULT_PROGRESSIVE_CHUNK_BYTES);
+            crate::execution::validate_progressive_chunk_bytes(
+                "upgrade_chunk_bytes",
+                upgrade_chunk_bytes,
+            )
+            .map_err(|err| err.to_string())?;
+            Ok(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes,
+            })
+        }
+        other => Err(format!(
+            "invalid wake mode {other:?}; expected \"blocking\" or \"progressive\""
+        )),
     }
-    let raw_level = query_level.or(body_req.level).unwrap_or(1);
-    let level = SleepLevel::from_u8(raw_level).map_err(|e| e.to_string())?;
-    let timeout_secs = query_timeout
-        .or(body_req.timeout_seconds)
-        .unwrap_or(DEFAULT_SLEEP_TIMEOUT_SECS);
+}
+
+fn parse_cache_resize_params(
+    query: Option<&str>,
+    body: &[u8],
+) -> std::result::Result<(runtime::CacheCapacityTarget, Duration), String> {
+    let params = admin_params!(query, body,
+        target_kv_bytes: u64 => "target_kv_bytes",
+        delta_bytes: i64 => "delta_bytes",
+        target_device_pages: u32 => "target_device_pages",
+        timeout_seconds: u64 => "timeout_seconds",
+    );
+    let target = runtime::CacheCapacityTarget::from_fields(
+        params.target_kv_bytes,
+        params.delta_bytes,
+        params.target_device_pages,
+    )?;
+    Ok((target, admin_timeout(params.timeout_seconds)?))
+}
+
+/// Splits an administration route's query string into `key=value` pairs.
+fn admin_query_pairs(
+    query: Option<&str>,
+) -> impl Iterator<Item = std::result::Result<(&str, &str), String>> {
+    query
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            pair.split_once('=')
+                .ok_or_else(|| format!("malformed query parameter {pair:?}"))
+        })
+}
+
+fn parse_query_value<T: std::str::FromStr>(
+    name: &str,
+    value: &str,
+) -> std::result::Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {name} {value:?}"))
+}
+
+/// Decodes an administration route's JSON body; an empty or whitespace-only body sets no
+/// fields.
+fn parse_admin_body<T: serde::de::DeserializeOwned + Default>(
+    body: &[u8],
+) -> std::result::Result<T, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))
+}
+
+/// Merges a parameter accepted in both the query string and the JSON body, which must agree
+/// when both give it.
+fn query_or_body<T: PartialEq + std::fmt::Display>(
+    name: &str,
+    query: Option<T>,
+    body: Option<T>,
+) -> std::result::Result<Option<T>, String> {
+    match (query, body) {
+        (Some(q), Some(b)) if q != b => Err(format!(
+            "conflicting {name} between query ({q}) and body ({b})"
+        )),
+        (query, body) => Ok(query.or(body)),
+    }
+}
+
+/// Applies the administration `timeout_seconds` default and range.
+fn admin_timeout(timeout_secs: Option<u64>) -> std::result::Result<Duration, String> {
+    let timeout_secs = timeout_secs.unwrap_or(DEFAULT_SLEEP_TIMEOUT_SECS);
     if !(1..=MAX_SLEEP_TIMEOUT_SECS).contains(&timeout_secs) {
         return Err(format!(
             "timeout_seconds must be between 1 and {MAX_SLEEP_TIMEOUT_SECS}"
         ));
     }
-    Ok((level, Duration::from_secs(timeout_secs)))
+    Ok(Duration::from_secs(timeout_secs))
 }
 
 /// Poll whether paused HTTP ingress has drained:
@@ -1687,9 +2139,10 @@ impl Drop for RestoreAdmissionOnDrop {
 
 async fn execute_wake_locked(
     state: &Arc<HttpState>,
+    mode: WakeMode,
 ) -> std::result::Result<WakeReport, (StatusCode, String)> {
     let runtime = state.runtime.clone();
-    match tokio::task::spawn_blocking(move || runtime.wake_up()).await {
+    match tokio::task::spawn_blocking(move || runtime.wake_up(mode)).await {
         Ok(Ok(report)) => {
             state.touch_activity();
             restore_sleep_paused_admission(state);
@@ -1704,13 +2157,18 @@ async fn execute_wake_locked(
 }
 
 async fn sleep_status_handler(State(state): State<Arc<HttpState>>) -> Response {
-    if !state.runtime.healthy() {
+    let Some(status) = state.runtime.healthy_sleep_snapshot() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable",
         );
+    };
+    if let Some(progressive) = status.visible_progressive() {
+        let mut payload = json!(status.sleep);
+        payload["progressive"] = json!(progressive);
+        return Json(payload).into_response();
     }
-    Json(state.runtime.sleep_status()).into_response()
+    Json(status.sleep).into_response()
 }
 
 async fn sleep_handler(
@@ -1728,7 +2186,7 @@ async fn sleep_handler(
         Ok(bytes) => bytes,
         Err((code, message)) => return error(code, message),
     };
-    let (level, timeout) = match parse_sleep_params(uri.query(), &body) {
+    let params = match parse_sleep_params(uri.query(), &body) {
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
@@ -1739,8 +2197,22 @@ async fn sleep_handler(
             "prepared model runtime is unavailable",
         );
     }
-    if let Err(err) = state.runtime.validate_sleep(level) {
-        return error(status(&err), err);
+    let validate_runtime = state.runtime.clone();
+    let validate_level = params.level;
+    let validate_chunk_bytes = params.host_vmm_chunk_bytes;
+    match tokio::task::spawn_blocking(move || {
+        validate_runtime.validate_sleep(validate_level, validate_chunk_bytes)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return error(status(&err), err),
+        Err(join_err) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("sleep validation task failed: {join_err}"),
+            );
+        }
     }
     let started = Instant::now();
     let already_sleeping = state.runtime.sleep_status().is_sleeping;
@@ -1756,7 +2228,7 @@ async fn sleep_handler(
             rollback_on_cancel.armed = true;
         }
     }
-    if !already_sleeping && !wait_for_ingress_drain(&state, timeout).await {
+    if !already_sleeping && !wait_for_ingress_drain(&state, params.timeout).await {
         return error(
             StatusCode::CONFLICT,
             "timed out waiting for active requests to finish before sleep",
@@ -1766,12 +2238,21 @@ async fn sleep_handler(
     // and failure-rollback ownership into a detached task so client disconnect
     // cannot drop admin_lock early or wedge admission on failure.
     rollback_on_cancel.armed = false;
-    let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+    let remaining = params
+        .timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(1));
     let sleep_state = state.clone();
+    let sleep_level = params.level;
+    let sleep_chunk_bytes = params.host_vmm_chunk_bytes;
     let result = tokio::spawn(async move {
         let _admin = admin;
         let runtime = sleep_state.runtime.clone();
-        match tokio::task::spawn_blocking(move || runtime.sleep(level, remaining)).await {
+        match tokio::task::spawn_blocking(move || {
+            runtime.sleep(sleep_level, remaining, sleep_chunk_bytes, params.warm_index)
+        })
+        .await
+        {
             Ok(Ok(report)) => Ok(report),
             Ok(Err(err)) => {
                 restore_sleep_paused_admission(&sleep_state);
@@ -1796,6 +2277,7 @@ async fn sleep_handler(
             "host_backup_bytes": report.host_backup_bytes,
             "evicted_checkpoints": report.evicted_checkpoints,
             "evicted_pages": report.evicted_pages,
+            "warm_preserved_checkpoints": report.warm_preserved_checkpoints,
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
         .into_response(),
@@ -1811,6 +2293,7 @@ async fn wake_up_handler(
     State(state): State<Arc<HttpState>>,
     request: Request,
 ) -> Response {
+    let uri = request.uri().clone();
     let body = match read_bounded_body(
         request.into_limited_body(),
         CONTROL_MAX_BODY_BYTES,
@@ -1821,13 +2304,10 @@ async fn wake_up_handler(
         Ok(bytes) => bytes,
         Err((code, message)) => return error(code, message),
     };
-    if !body.iter().all(u8::is_ascii_whitespace) {
-        let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
-            serde_json::from_slice(&body);
-        if let Err(err) = parsed {
-            return error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
-        }
-    }
+    let mode = match parse_wake_params(uri.query(), &body) {
+        Ok(mode) => mode,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     let wake_state = state.clone();
     let result = tokio::spawn(async move {
         let _admin = wake_state.admin_lock.clone().lock_owned().await;
@@ -1841,25 +2321,99 @@ async fn wake_up_handler(
             return Err((status(&err), err.to_string()));
         }
         let started = Instant::now();
-        execute_wake_locked(&wake_state)
+        execute_wake_locked(&wake_state, mode)
             .await
             .map(|report| (report, started.elapsed()))
     })
     .await;
     match result {
-        Ok(Ok((report, elapsed))) => Json(json!({
-            "is_sleeping": false,
-            "level": Value::Null,
-            "restored_bytes": report.restored_bytes,
-            "elapsed_ms": elapsed.as_millis() as u64,
-        }))
-        .into_response(),
+        Ok(Ok((report, elapsed))) => {
+            let mut payload = json!({
+                "is_sleeping": false,
+                "level": Value::Null,
+                "restored_bytes": report.restored_bytes,
+                "warm_preserved_checkpoints": report.warm_preserved_checkpoints,
+                "elapsed_ms": elapsed.as_millis() as u64,
+            });
+            if let Some(progressive) = report.progressive {
+                payload["progressive"] = json!(progressive);
+            }
+            Json(payload).into_response()
+        }
         Ok(Err((code, message))) => error(code, message),
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "wake task panicked before completion",
         ),
     }
+}
+
+/// Report live KV cache capacity for `GET /v1/cache/capacity`.
+async fn cache_capacity_handler(State(state): State<Arc<HttpState>>) -> Response {
+    let Some(status) = state.runtime.healthy_sleep_snapshot() else {
+        return admin_failure(&Error::admission(
+            AdmissionError::Unavailable,
+            "prepared model runtime is unavailable",
+        ));
+    };
+    Json(status.balloon).into_response()
+}
+
+/// Resize the live KV cache for `POST /v1/cache/capacity`.
+async fn resize_cache_handler(
+    State(state): State<Arc<HttpState>>,
+    request: Request,
+) -> Response {
+    let uri = request.uri().clone();
+    let body = match read_bounded_body(
+        request.into_limited_body(),
+        CONTROL_MAX_BODY_BYTES,
+        CONTROL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((code, message)) => return error(code, message),
+    };
+    let (target, timeout) = match parse_cache_resize_params(uri.query(), &body) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return admin_failure(&Error::admission(AdmissionError::Invalid, message));
+        }
+    };
+    let panicked = || {
+        Error::execution(
+            ExecutionError::Worker,
+            "KV cache resize task panicked before completion",
+        )
+    };
+    let resize_state = state.clone();
+    let result = tokio::spawn(async move {
+        let _admin = resize_state.admin_lock.clone().lock_owned().await;
+        if *resize_state.shutdown_tx.borrow() || !resize_state.runtime.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        let runtime = resize_state.runtime.clone();
+        tokio::task::spawn_blocking(move || runtime.resize_kv_cache(target, timeout))
+            .await
+            .unwrap_or_else(|_| Err(panicked()))
+    })
+    .await
+    .unwrap_or_else(|_| Err(panicked()));
+    match result {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(err) => admin_failure(&err),
+    }
+}
+
+/// Administration error response carrying the HTTP status, error `type`, and `code` that
+/// `failure` maps to (for example `invalid_request`, `unsupported_feature`, `conflict`, or
+/// `capacity_exhausted`).
+fn admin_failure(failure: &Error) -> Response {
+    (status(failure), Json(protocol::Protocol::Chat.failure(failure))).into_response()
 }
 
 pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
@@ -1913,7 +2467,17 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
         let level = state
             .sleep_on_idle_level
             .resolve(state.runtime.default_sleep_level());
-        if let Err(err) = state.runtime.validate_sleep(level) {
+        let runtime = state.runtime.clone();
+        let validation = tokio::task::spawn_blocking(move || runtime.validate_sleep(level, None))
+            .await
+            .map_err(|err| {
+                Error::execution(
+                    ExecutionError::Worker,
+                    format!("idle sleep validation task failed: {err}"),
+                )
+            })
+            .and_then(|res| res);
+        if let Err(err) = validation {
             if state.log_to_stderr {
                 eprintln!("warning: idle sleep (level {}) skipped: {err}", level.as_u8());
             }
@@ -1946,7 +2510,7 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
             continue;
         }
         let runtime = state.runtime.clone();
-        let result = tokio::task::spawn_blocking(move || runtime.sleep(level, drain_timeout)).await;
+        let result = tokio::task::spawn_blocking(move || runtime.sleep(level, drain_timeout, None, None)).await;
         match result {
             Ok(Ok(_report)) => {}
             Ok(Err(err)) => {
@@ -2033,7 +2597,7 @@ async fn run_detached_auto_wake(
             "HTTP admission is paused".into(),
         ))
     } else {
-        execute_wake_locked(state).await.map(|_| ())
+        execute_wake_locked(state, WakeMode::Blocking).await.map(|_| ())
     };
     // Clear the singleflight slot before releasing admin_lock so awakened waiters
     // observe restored admission and an uncontended lock, while post-failure
@@ -2231,7 +2795,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     for (name, help, value) in [
         (
             "http_inflight_requests",
-            "Reserved HTTP admission slots; a batch holds one slot per generation.",
+            "Reserved HTTP admission slots held from ingress until the response delivery stream finishes or drops (a batch holds one slot per generation); may remain non-zero briefly after flare_active_requests drops to zero.",
             state.ingress_capacity - state.ingress_slots.available_permits(),
         ),
         (
@@ -2326,20 +2890,22 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
-        let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
-        let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
-        let anthropic = (protocol == protocol::Protocol::Messages)
-            .then(|| request.headers().get("x-api-key"))
-            .flatten()
-            .map(|v| v.as_bytes());
-        let valid = (authorization.is_none() || bearer.is_some())
-            && bearer
-                .or(anthropic)
-                .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
-            && bearer
-                .into_iter()
-                .chain(anthropic)
-                .all(|v| constant_time_eq(v, key.as_bytes()));
+        let mut auth_header_valid = true;
+        let mut presented = 0usize;
+        let mut all_match = true;
+        for value in request.headers().get_all(axum::http::header::AUTHORIZATION) {
+            if let Some(token) = value.as_bytes().strip_prefix(b"Bearer ") {
+                presented += 1;
+                all_match &= constant_time_eq(token, key.as_bytes());
+            } else {
+                auth_header_valid = false;
+            }
+        }
+        for value in request.headers().get_all("x-api-key") {
+            presented += 1;
+            all_match &= constant_time_eq(value.as_bytes(), key.as_bytes());
+        }
+        let valid = auth_header_valid && presented > 0 && all_match;
         if !valid {
             if request
                 .headers()
@@ -2555,6 +3121,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     }
 }
 
@@ -2807,13 +3374,108 @@ mod observation_tests {
             .unwrap_err();
         assert!(err.contains("conflicting timeout_seconds"), "{err}");
 
-        let (level, timeout) = parse_sleep_params(
+        let parsed = parse_sleep_params(
             Some("level=2&timeout_seconds=45"),
             br#"{"level":2,"timeout_seconds":45}"#,
         )
         .unwrap();
-        assert_eq!(level, SleepLevel::Level2);
-        assert_eq!(timeout, Duration::from_secs(45));
+        assert_eq!(parsed.level, SleepLevel::Level2);
+        assert_eq!(parsed.timeout, Duration::from_secs(45));
+        assert_eq!(parsed.host_vmm_chunk_bytes, None);
+        assert_eq!(parsed.warm_index, None);
+        let warm = parse_sleep_params(Some("warm_index=true"), b"").unwrap();
+        assert_eq!(warm.warm_index, Some(true));
+        let cold = parse_sleep_params(None, br#"{"warm_index":false}"#).unwrap();
+        assert_eq!(cold.warm_index, Some(false));
+    }
+
+    #[test]
+    fn parse_sleep_params_validates_host_vmm_backing_and_chunk_bytes() {
+        let parsed = parse_sleep_params(Some("backing=host_vmm"), b"").unwrap();
+        assert_eq!(parsed.level, SleepLevel::Level1);
+        assert_eq!(parsed.host_vmm_chunk_bytes, Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES));
+
+        let parsed = parse_sleep_params(
+            None,
+            br#"{"level":1,"backing":"host_vmm","chunk_bytes":33554432}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.host_vmm_chunk_bytes, Some(33_554_432));
+
+        let err = parse_sleep_params(Some("backing=host_vmm&level=2"), b"").unwrap_err();
+        assert!(err.contains("only supported for level 1"), "{err}");
+
+        let err = parse_sleep_params(Some("chunk_bytes=16777216"), b"").unwrap_err();
+        assert!(err.contains("only valid when backing=host_vmm"), "{err}");
+
+        let err = parse_sleep_params(Some("backing=host_vmm&chunk_bytes=0"), b"").unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let huge = format!("backing=host_vmm&chunk_bytes={}", usize::MAX);
+        let err = parse_sleep_params(Some(&huge), b"").unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let err = parse_sleep_params(Some("backing=host_ram"), br#"{"backing":"host_vmm"}"#)
+            .unwrap_err();
+        assert!(err.contains("conflicting backing"), "{err}");
+
+        let err = parse_sleep_params(
+            Some("backing=host_vmm&chunk_bytes=2097152"),
+            br#"{"chunk_bytes":4194304}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting chunk_bytes"), "{err}");
+
+        let err = parse_sleep_params(Some("backing=disk"), b"").unwrap_err();
+        assert!(err.contains("invalid sleep backing"), "{err}");
+    }
+
+    #[test]
+    fn parse_wake_params_validates_mode_and_upgrade_chunk_bytes() {
+        assert_eq!(parse_wake_params(None, b"").unwrap(), WakeMode::Blocking);
+        assert_eq!(parse_wake_params(None, b"{}").unwrap(), WakeMode::Blocking);
+        assert!(parse_wake_params(None, br#"["progressive", null]"#).is_err());
+        assert_eq!(
+            parse_wake_params(Some("mode=progressive"), b"").unwrap(),
+            WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            parse_wake_params(
+                None,
+                br#"{"mode":"progressive","upgrade_chunk_bytes":4194304}"#
+            )
+            .unwrap(),
+            WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: 4_194_304,
+            }
+        );
+
+        let err = parse_wake_params(Some("upgrade_chunk_bytes=4194304"), b"").unwrap_err();
+        assert!(err.contains("only valid when mode=progressive"), "{err}");
+
+        let err = parse_wake_params(Some("mode=progressive&upgrade_chunk_bytes=0"), b"")
+            .unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let huge = format!("mode=progressive&upgrade_chunk_bytes={}", usize::MAX);
+        let err = parse_wake_params(Some(&huge), b"").unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let err = parse_wake_params(Some("mode=blocking"), br#"{"mode":"progressive"}"#)
+            .unwrap_err();
+        assert!(err.contains("conflicting wake mode"), "{err}");
+
+        let err = parse_wake_params(
+            Some("mode=progressive&upgrade_chunk_bytes=2097152"),
+            br#"{"upgrade_chunk_bytes":4194304}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting upgrade_chunk_bytes"), "{err}");
+
+        let err = parse_wake_params(None, br#"{"unknown":true}"#).unwrap_err();
+        assert!(err.contains("invalid JSON body"), "{err}");
     }
 
     #[test]

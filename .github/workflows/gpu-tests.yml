@@ -171,16 +171,8 @@ jobs:
             tests/test_compilation.py \
             tests/test_kv_codec.py \
             -q
-          # `test_core_snapshot.py` and `test_runtime_core.py` depend on
-          # `helios/tests/runtime_core_fixture.py` (pre-existing b12x dense_gemm
-          # parameter-size assertion drift); tracked in docs/TODO.txt.
           failed=0
           while IFS= read -r test_file; do
-            case "$test_file" in
-              tests/preparation/test_core_snapshot.py|tests/preparation/test_runtime_core.py)
-                continue
-                ;;
-            esac
             echo "=== $test_file ==="
             if ! .venv/bin/python -m pytest "$test_file" -q; then
               failed=1
@@ -287,6 +279,6 @@ jobs:
           FLARE_RUN_CUDA_TESTS: "1"
           FLARE_RUN_TP_CUDA_TESTS: "1"
         run: |
-          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py tests/preparation/test_peer_slab_cuda.py tests/preparation/test_compile_pool_multi_gpu_cuda.py -q
+          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py tests/preparation/test_peer_slab_cuda.py tests/preparation/test_compile_pool_multi_gpu_cuda.py tests/preparation/test_capture_collectives_cuda.py -q
           .venv/bin/python -m pytest tests/direct/test_startup_tuning_cuda.py -k "[2]" -q
           .venv/bin/torchrun --standalone --nproc_per_node=2 -m pytest tests/preparation/test_staged_compilation.py -k test_staged_compilation_tp2_distributed -q

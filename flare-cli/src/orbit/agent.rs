@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use flare_helios::core::cache::{self as helios_cache, Entry as CacheEntry, Root as CacheRoot};
 use flare_helios::execution::roce_fabric::Selection;
 use flare_helios::runtime_core::{CoreFormat, NativeResources, Publisher, VerifiedCore};
+use flare_helios::server::{CacheCapacityTarget, DEFAULT_SLEEP_TIMEOUT_SECS, MAX_SLEEP_TIMEOUT_SECS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -81,6 +82,10 @@ pub struct Hello {
     /// rank zero's HTTP administration endpoints.
     #[serde(default)]
     pub sleep: bool,
+    /// The sender handles `frame::CACHE_CAPACITY` by forwarding authenticated KV cache resize
+    /// requests to rank zero's `POST /v1/cache/capacity` endpoint.
+    #[serde(default)]
+    pub cache_capacity: bool,
     /// The sender honors the optional `sparse` flag on `PUT` and `TRANSFER` so digest-named
     /// packed primaries and shared companions can transfer sparse rank byte ranges without
     /// triggering the legacy whole-file content-addressed blob check.
@@ -136,6 +141,17 @@ impl Hello {
         } else {
             Err(
                 "agent does not support sleep/wake (`frame::SLEEP` / `frame::WAKE`); update it with `flare agent install`"
+                    .into(),
+            )
+        }
+    }
+
+    pub fn require_cache_capacity(&self) -> Result<(), Failure> {
+        if self.cache_capacity {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support live KV cache resizing (`frame::CACHE_CAPACITY`); update it with `flare agent install`"
                     .into(),
             )
         }
@@ -370,15 +386,7 @@ fn config_file(rank_zero: &[String]) -> Option<PathBuf> {
 
 /// Free bytes on the filesystem holding `path`.
 pub fn free_bytes(path: &Path) -> u64 {
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return 0;
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: path is a valid C string and stat is a valid out-pointer.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return 0;
-    }
-    stat.f_bavail as u64 * stat.f_frsize as u64
+    flare_helios::free_space(path).unwrap_or(0)
 }
 
 /// The JSON body of a frame, read within `limit`.
@@ -2472,6 +2480,7 @@ impl Agent {
             download_progress: true,
             roce_hairpin: true,
             sleep: true,
+            cache_capacity: true,
             sparse_transfer: true,
             rendezvous_auth: true,
             self_update: true,
@@ -2700,8 +2709,24 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
     let max_preauth_per_ip = agent.max_preauth_per_ip;
     #[cfg(not(test))]
     let max_preauth_per_ip = MAX_PREAUTH_PER_IP;
+    let mut last_accept_warning: Option<Instant> = None;
     for connection in listener.incoming() {
-        let Ok(stream) = connection else { continue };
+        let stream = match connection {
+            Ok(stream) => stream,
+            Err(error) => {
+                if agent_accept_error_requires_backoff(&error) {
+                    let now = Instant::now();
+                    if last_accept_warning
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5))
+                    {
+                        eprintln!("orbit agent accept error (backing off 50ms): {error}");
+                        last_accept_warning = Some(now);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+        };
         let Some(session_guard) = SlotGuard::try_acquire(&active_sessions, MAX_SESSIONS) else {
             let peer = stream
                 .peer_addr()
@@ -2884,6 +2909,14 @@ fn session(
                     sleep_group(agent, &request)
                 } else {
                     wake_group(agent, &request)
+                }
+            }
+            frame::CACHE_CAPACITY => {
+                let request = json_body(&mut session, length)?;
+                if !hello.cache_capacity {
+                    Err("controller did not negotiate cache capacity resize".into())
+                } else {
+                    resize_group_cache(agent, &request)
                 }
             }
             frame::REMOVE => {
@@ -5462,6 +5495,23 @@ fn post_rank_zero_admin(
     Err(format!("POST {url} returned HTTP {status}: {detail}").into())
 }
 
+/// Reject invalid admin frame timeouts before forwarding the request to the HTTP server.
+fn admin_timeout_seconds(request: &Value) -> Result<u64, Failure> {
+    let timeout_seconds = match request.get("timeout_seconds") {
+        None | Some(Value::Null) => DEFAULT_SLEEP_TIMEOUT_SECS,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Failure::from("invalid timeout_seconds: expected unsigned integer"))?,
+    };
+    if !(1..=MAX_SLEEP_TIMEOUT_SECS).contains(&timeout_seconds) {
+        return Err(format!(
+            "invalid timeout_seconds {timeout_seconds}: expected 1..={MAX_SLEEP_TIMEOUT_SECS}"
+        )
+        .into());
+    }
+    Ok(timeout_seconds)
+}
+
 fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     let group = named_group(agent, request)?;
     let level = request
@@ -5471,15 +5521,7 @@ fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     if level != 1 && level != 2 {
         return Err(format!("invalid sleep level {level}: expected 1 or 2").into());
     }
-    let timeout_seconds = request
-        .get("timeout_seconds")
-        .and_then(Value::as_u64)
-        .unwrap_or(30);
-    if !(1..=3600).contains(&timeout_seconds) {
-        return Err(
-            format!("invalid timeout_seconds {timeout_seconds}: expected 1..=3600").into(),
-        );
-    }
+    let timeout_seconds = admin_timeout_seconds(request)?;
     if group.is_waking() {
         return Err(format!("group {} ({}) is currently waking", group.id, group.name).into());
     }
@@ -5567,6 +5609,55 @@ fn wake_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             Err(err)
         }
     }
+}
+
+fn resize_group_cache(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
+    let group = named_group(agent, request)?;
+    if !group.running() {
+        return Err(format!("group {} rank {} is not running", group.id, group.rank).into());
+    }
+    if group.is_sleeping() || group.is_waking() {
+        return Err(format!(
+            "cannot resize the KV cache for group {} ({}): group is sleeping or waking",
+            group.id, group.name
+        )
+        .into());
+    }
+    let target_kv_bytes = match request.get("target_kv_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| Failure::from("invalid target_kv_bytes: expected unsigned integer"))?,
+        ),
+    };
+    let delta_bytes = match request.get("delta_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| Failure::from("invalid delta_bytes: expected signed integer"))?,
+        ),
+    };
+    let target_device_pages = match request.get("target_device_pages") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let pages = v.as_u64().ok_or_else(|| {
+                Failure::from("invalid target_device_pages: expected unsigned integer")
+            })?;
+            Some(
+                u32::try_from(pages)
+                    .map_err(|_| Failure::from("target_device_pages exceeds u32"))?,
+            )
+        }
+    };
+    let target =
+        CacheCapacityTarget::from_fields(target_kv_bytes, delta_bytes, target_device_pages)?;
+    let timeout_seconds = admin_timeout_seconds(request)?;
+    let (field, value) = target.request_field();
+    let mut payload = serde_json::Map::new();
+    payload.insert(field.into(), value);
+    payload.insert("timeout_seconds".into(), json!(timeout_seconds));
+    let http_timeout = Duration::from_secs(timeout_seconds.saturating_add(60));
+    post_rank_zero_admin(&group, "/v1/cache/capacity", &Value::Object(payload), http_timeout)
 }
 
 fn stop(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
@@ -5842,14 +5933,39 @@ fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                     })
                     .collect::<Vec<_>>()
             };
-            let listeners = super::phase2::spawn_probe_listeners(
+            let expected_devices: BTreeMap<String, String> = match &request["devices"] {
+                Value::Null => BTreeMap::new(),
+                other => {
+                    let map: BTreeMap<String, String> = serde_json::from_value(other.clone())
+                        .map_err(|_| {
+                            "FABRIC_CHECK devices must be a map of IP to HCA device name"
+                        })?;
+                    if map.len() > super::phase2::MAX_FABRIC_CHECK_ITEMS {
+                        return Err("FABRIC_CHECK devices map exceeds limit".into());
+                    }
+                    map
+                }
+            };
+            let rdma_requested = request["rdma"].as_bool().unwrap_or(false);
+            #[cfg(test)]
+            let rdma_enabled = rdma_requested
+                && super::rdma_probe::compiled_with_rdma()
+                && agent.fabric_endpoints.is_none();
+            #[cfg(not(test))]
+            let rdma_enabled = rdma_requested && super::rdma_probe::compiled_with_rdma();
+            let listeners = super::phase2::spawn_probe_listeners_with_rdma(
                 &listener_specs,
                 &token,
                 listener_timeout,
                 holds,
                 cancel,
+                rdma_enabled,
+                &agent.roce,
+                &expected_devices,
             )?;
-            Ok(json!({"listeners": listeners}).to_string().into_bytes())
+            Ok(json!({"listeners": listeners, "rdma": rdma_enabled})
+                .to_string()
+                .into_bytes())
         }
         Some("probe") => {
             let targets: Vec<super::phase2::RailProbeTarget> =
@@ -5898,10 +6014,11 @@ fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             let results = if let Some(prober) = &agent.fabric_prober {
                 prober(&targets, &token)
             } else {
-                super::phase2::run_rail_probes(&targets, &token)
+                super::phase2::run_rail_probes_with_selection(&targets, &token, &agent.roce)
             };
             #[cfg(not(test))]
-            let results = super::phase2::run_rail_probes(&targets, &token);
+            let results =
+                super::phase2::run_rail_probes_with_selection(&targets, &token, &agent.roce);
             Ok(json!({"results": results}).to_string().into_bytes())
         }
         other => Err(format!("unknown FABRIC_CHECK action {other:?}").into()),
@@ -6099,6 +6216,15 @@ fn terminate_unreaped_process_group_and_reap(child: &mut std::process::Child) ->
 
 const MAX_PREPARE_LOG_LINE_BYTES: usize = 8192;
 
+fn agent_accept_error_requires_backoff(error: &std::io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 fn forward_bounded_lines<R: std::io::Read>(mut stream: R, tx: mpsc::SyncSender<String>) {
     let mut read_buf = [0u8; 4096];
     let mut line_buf = Vec::<u8>::new();
@@ -6112,8 +6238,10 @@ fn forward_bounded_lines<R: std::io::Read>(mut stream: R, tx: mpsc::SyncSender<S
     };
     loop {
         let n = match stream.read(&mut read_buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
         for &byte in &read_buf[..n] {
             if byte == b'\n' || byte == b'\r' {
@@ -6995,6 +7123,7 @@ pub mod tests {
             download_progress: true,
             roce_hairpin: true,
             sleep: true,
+            cache_capacity: true,
             sparse_transfer: true,
             rendezvous_auth: true,
             self_update: true,
@@ -9205,6 +9334,48 @@ exit 0
     }
 
     #[test]
+    fn forward_bounded_lines_retries_eintr_and_agent_accept_backoff_classifies_emfile() {
+        struct InterruptedReader<'a> {
+            interrupts: usize,
+            inner: std::io::Cursor<&'a [u8]>,
+        }
+        impl std::io::Read for InterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        let reader = InterruptedReader {
+            interrupts: 3,
+            inner: std::io::Cursor::new(b"first line\nsecond line\n"),
+        };
+        forward_bounded_lines(reader, tx);
+        let lines: Vec<String> = rx.into_iter().collect();
+        assert_eq!(lines, vec!["first line", "second line"]);
+
+        for kind in [
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(!agent_accept_error_requires_backoff(&std::io::Error::from(
+                kind
+            )));
+        }
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            assert!(agent_accept_error_requires_backoff(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+    }
+
+    #[test]
     fn detached_rank_survives_controller_session_disconnect() {
         let harness = harness(35);
         let mut session = pair_accept_first(&harness);
@@ -9838,14 +10009,20 @@ exit 0
         let key = &harness.controller;
         let mut hello = controller_hello(key);
         hello.sleep = false;
-        for (tag, body) in [
-            (24, json!({"action": "listen"})),
-            (25, json!({"action": "identity"})),
+        hello.cache_capacity = false;
+        for (tag, body, expected) in [
+            (24, json!({"action": "listen"}), "did not negotiate sleep/wake"),
+            (25, json!({"action": "identity"}), "did not negotiate sleep/wake"),
+            (
+                frame::CACHE_CAPACITY,
+                json!({"group": "grp", "target_device_pages": 16}),
+                "did not negotiate cache capacity resize",
+            ),
         ] {
             let mut session = Session::connect(&harness.address, key).unwrap();
             exchange_hello(&mut session, &hello).unwrap();
             let err = session.request(tag, &body).unwrap_err().to_string();
-            assert!(err.contains("did not negotiate sleep/wake"), "{err}");
+            assert!(err.contains(expected), "{err}");
         }
     }
 
@@ -9995,6 +10172,164 @@ exit 0
         assert_eq!(body0["timeout_seconds"], 45);
         assert!(seen[1].0.starts_with("POST /v1/wake_up "), "{:?}", seen[1]);
         assert_eq!(seen[1].1, "Bearer orbit-secret-token");
+    }
+
+    #[test]
+    fn cache_capacity_frame_forwards_authenticated_request_and_rejects_sleeping_or_invalid_args() {
+        let harness = harness(99);
+        let key_path = harness.temp.path().join("resize-api-key");
+        fs::write(&key_path, "orbit-resize-token
+").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_recorded = Arc::clone(&recorded);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw_bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                raw_bytes.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw_bytes[..header_end - 4]).into_owned();
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            while raw_bytes.len() < header_end + content_len {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                raw_bytes.extend_from_slice(&buf[..n]);
+            }
+            let body = String::from_utf8_lossy(&raw_bytes[header_end..header_end + content_len])
+                .into_owned();
+            let req_line = head.lines().next().unwrap_or("").to_owned();
+            let auth = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            server_recorded
+                .lock()
+                .unwrap()
+                .push((req_line, auth, body.to_owned()));
+            let payload = r#"{"previous_device_pages":64,"active_device_pages":32,"max_device_pages":64,"active_device_bytes":67108864,"max_device_bytes":134217728,"reclaimed_bytes":67108864,"restored_bytes":0,"migrated_pages":8,"evicted_pages":0,"elapsed_ms":12}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                payload.len(),
+                payload
+            );
+            use std::io::Write;
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let group = Arc::new(Group {
+            id: "grp-resize".into(),
+            name: "grp-resize".into(),
+            rank: 0,
+            single_host: true,
+            core: "model.safetensors".into(),
+            spec_digest: None,
+            owner: None,
+            world_size: None,
+            rank_bytes: None,
+            gpus: vec!["0".into()],
+            pid: 0,
+            reap: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            metrics_url: None,
+            api_url: Some(format!("http://127.0.0.1:{port}")),
+            api_key_file: Some(key_path),
+            config_file: None,
+            started: Instant::now(),
+            log: Mutex::new(Log {
+                lines: VecDeque::new(),
+                bytes: 0,
+                exit: None,
+                subscribers: Vec::new(),
+                pins: None,
+                core_lease: None,
+                staging_lease: None,
+                rendezvous_token: None,
+            }),
+            metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Awake),
+        });
+        harness.agent.groups.lock().unwrap().push(Arc::clone(&group));
+
+        let mut session = pair_accept_first(&harness);
+        // Forward authenticated shrink request cleanly first while session is open.
+        let reply: Value = serde_json::from_slice(
+            &session
+                .request(
+                    frame::CACHE_CAPACITY,
+                    &json!({"group": "grp-resize", "target_device_pages": 32, "timeout_seconds": 15}),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["active_device_pages"], 32);
+        assert_eq!(reply["reclaimed_bytes"], 67108864);
+
+        // Reject ambiguous target fields (Orbit closes session after ERROR frame).
+        let bad = session
+            .request(
+                frame::CACHE_CAPACITY,
+                &json!({"group": "grp-resize", "target_kv_bytes": 1024, "delta_bytes": -512}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("specify exactly one"), "{bad}");
+
+        // A non-integer timeout is rejected instead of falling back to the default.
+        let mut session_timeout = connect(&harness, &harness.controller);
+        let bad_timeout = session_timeout
+            .request(
+                frame::CACHE_CAPACITY,
+                &json!({"group": "grp-resize", "target_device_pages": 16, "timeout_seconds": "abc"}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad_timeout.contains("invalid timeout_seconds"), "{bad_timeout}");
+
+        // Open a fresh paired controller session to verify sleeping rejection.
+        let mut session2 = connect(&harness, &harness.controller);
+        group.record_sleep(1);
+        let sleeping_err = session2
+            .request(
+                frame::CACHE_CAPACITY,
+                &json!({"group": "grp-resize", "target_device_pages": 16}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(sleeping_err.contains("sleeping"), "{sleeping_err}");
+
+        server.join().unwrap();
+        let seen = recorded.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("POST /v1/cache/capacity "), "{:?}", seen[0]);
+        assert_eq!(seen[0].1, "Bearer orbit-resize-token");
+        let body: Value = serde_json::from_str(&seen[0].2).unwrap();
+        assert_eq!(body["target_device_pages"], 32);
+        assert_eq!(body["timeout_seconds"], 15);
     }
 
     #[test]
@@ -13333,11 +13668,16 @@ exit 0
             )
             .unwrap_err()
             .to_string();
+        let lower = err.to_ascii_lowercase();
         assert!(
-            err.contains("exceeds")
-                || err.contains("Connection reset")
-                || err.contains("unexpected eof")
-                || err.contains("failed to fill whole buffer"),
+            lower.contains("exceeds")
+                || lower.contains("connection reset")
+                || lower.contains("forcibly closed")
+                || lower.contains("broken pipe")
+                || lower.contains("connection was aborted")
+                || lower.contains("connection aborted")
+                || lower.contains("unexpected eof")
+                || lower.contains("failed to fill whole buffer"),
             "{err}"
         );
         assert!(harness.agent.dir.controllers().unwrap().is_none());
@@ -14353,6 +14693,84 @@ exit 0
         assert!(
             err.contains("refusing self-update on Linux x86_64 RoCE build"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn fabric_check_listen_validates_devices_and_reports_rdma_flag() {
+        let node = harness(77);
+        let token = "aa".repeat(32);
+
+        // Valid devices map succeeds and reports `rdma: false` for synthetic test fabric endpoints.
+        let ok_reply: Value = serde_json::from_slice(
+            &fabric_check(
+                &node.agent,
+                &json!({
+                    "action": "listen",
+                    "token": token,
+                    "ips": ["127.0.0.1"],
+                    "expected": {"127.0.0.1": 1},
+                    "devices": {"127.0.0.1": "loopback"},
+                    "rdma": true,
+                    "timeout_secs": 1,
+                }),
+            )
+            .expect("valid FABRIC_CHECK listen should succeed"),
+        )
+        .unwrap();
+        assert_eq!(ok_reply["rdma"], false);
+        assert!(ok_reply["listeners"]["127.0.0.1"].as_u64().unwrap() > 0);
+        // Cancel the spawned listener so the test does not wait for timeout_secs.
+        let _ = fabric_check(
+            &node.agent,
+            &json!({"action": "cancel", "token": token}),
+        );
+
+        // Malformed devices (not an IP->HCA string map) is rejected.
+        let bad_err = fabric_check(
+            &node.agent,
+            &json!({
+                "action": "listen",
+                "token": "bb".repeat(32),
+                "ips": ["127.0.0.1"],
+                "expected": {"127.0.0.1": 1},
+                "devices": ["loopback"],
+                "rdma": true,
+                "timeout_secs": 1,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_err.contains("devices must be a map"),
+            "unexpected error for malformed devices: {bad_err}"
+        );
+
+        // Oversized devices map (> MAX_FABRIC_CHECK_ITEMS) is rejected.
+        let mut oversized = serde_json::Map::new();
+        for i in 0..=crate::orbit::phase2::MAX_FABRIC_CHECK_ITEMS {
+            oversized.insert(
+                format!("127.0.{}.{}", i / 256, i % 256),
+                Value::String(format!("mlx5_{i}")),
+            );
+        }
+        let big_err = fabric_check(
+            &node.agent,
+            &json!({
+                "action": "listen",
+                "token": "cc".repeat(32),
+                "ips": ["127.0.0.1"],
+                "expected": {"127.0.0.1": 1},
+                "devices": Value::Object(oversized),
+                "rdma": true,
+                "timeout_secs": 1,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            big_err.contains("devices map exceeds limit"),
+            "unexpected error for oversized devices: {big_err}"
         );
     }
 }

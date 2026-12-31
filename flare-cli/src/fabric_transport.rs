@@ -187,22 +187,56 @@ impl Connections {
     }
 }
 
+const MIN_RELAY_BUFFER_BYTES: usize = 8 * 1024;
+const MAX_RELAY_BUFFER_BYTES: usize = 512 * 1024;
+const RELAY_BUFFER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Keep relay heap bounded across `(world - 1) * streams` bidirectional bridges while
+/// preserving full 512 KiB buffers on typical cluster stream counts.
+fn relay_buffer_bytes(world: usize, streams: usize) -> usize {
+    let copiers = 2usize
+        .saturating_mul(world.saturating_sub(1))
+        .saturating_mul(streams)
+        .max(1);
+    (RELAY_BUFFER_BUDGET_BYTES / copiers).clamp(MIN_RELAY_BUFFER_BYTES, MAX_RELAY_BUFFER_BYTES)
+}
+
+fn copy_buffered(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    buffer_bytes: usize,
+) -> io::Result<u64> {
+    let mut buffer = vec![0u8; buffer_bytes.max(MIN_RELAY_BUFFER_BYTES)];
+    let mut total = 0u64;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        writer.write_all(&buffer[..read])?;
+        total += read as u64;
+    }
+}
+
 /// On EOF or error, close both directions before joining the other blocked copier.
 fn bridge<A: Read + Write + Send, B: Read + Write + Send>(
     mut left: A,
     mut right: B,
     mut left_copy: A,
     mut right_copy: B,
+    buffer_bytes: usize,
     stop: impl FnOnce(),
 ) -> Result<(), Failure> {
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         let second = sender.clone();
         let a = scope.spawn(move || {
-            let _ = sender.send(io::copy(&mut left, &mut right));
+            let _ = sender.send(copy_buffered(&mut left, &mut right, buffer_bytes));
         });
         let b = scope.spawn(move || {
-            let _ = second.send(io::copy(&mut right_copy, &mut left_copy));
+            let _ = second.send(copy_buffered(&mut right_copy, &mut left_copy, buffer_bytes));
         });
         let result = receiver
             .recv()
@@ -309,7 +343,8 @@ fn relay(
     held.lock().unwrap().tcp(&socket)?;
     socket.set_read_timeout(None)?;
     let upstream = upstream(config, topology, destination, stream, held)?;
-    bridge(&socket, &upstream, &socket, &upstream, || {
+    let buffer_bytes = relay_buffer_bytes(config.world, config.streams);
+    bridge(&socket, &upstream, &socket, &upstream, buffer_bytes, || {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
     })
@@ -329,7 +364,8 @@ fn local(
     }
     socket.set_read_timeout(None)?;
     let upstream = upstream(config, topology, destination, stream, held)?;
-    bridge(&socket, &upstream, &socket, &upstream, || {
+    let buffer_bytes = relay_buffer_bytes(config.world, config.streams);
+    bridge(&socket, &upstream, &socket, &upstream, buffer_bytes, || {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
     })
@@ -397,8 +433,53 @@ fn drain_results(receiver: &mpsc::Receiver<Result<(), Failure>>, error: &mut Opt
     }
 }
 
-fn retry_accept(kind: io::ErrorKind) -> bool {
-    matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcceptDisposition {
+    WouldBlock,
+    RetryImmediate,
+    RetryBackoff,
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptDisposition {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return AcceptDisposition::WouldBlock;
+    }
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) {
+        return AcceptDisposition::RetryImmediate;
+    }
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENONET)) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    AcceptDisposition::Fatal
 }
 
 fn serve(
@@ -447,11 +528,14 @@ fn serve(
                         }));
                     }
                 }
-                Err(e) if retry_accept(e.kind()) => {}
-                Err(e) => {
-                    error = Some(e.into());
-                    break;
-                }
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptDisposition::WouldBlock | AcceptDisposition::RetryImmediate => {}
+                    AcceptDisposition::RetryBackoff => thread::sleep(Duration::from_millis(50)),
+                    AcceptDisposition::Fatal => {
+                        error = Some(e.into());
+                        break;
+                    }
+                },
             }
             if let Some(local_listener) = &local_listener {
                 match local_listener.accept() {
@@ -470,11 +554,16 @@ fn serve(
                             let _ = sender.send(local(socket, config, topology, held, slots));
                         }));
                     }
-                    Err(e) if retry_accept(e.kind()) => {}
-                    Err(e) => {
-                        error = Some(e.into());
-                        break;
-                    }
+                    Err(e) => match classify_accept_error(&e) {
+                        AcceptDisposition::WouldBlock | AcceptDisposition::RetryImmediate => {}
+                        AcceptDisposition::RetryBackoff => {
+                            thread::sleep(Duration::from_millis(50))
+                        }
+                        AcceptDisposition::Fatal => {
+                            error = Some(e.into());
+                            break;
+                        }
+                    },
                 }
             }
             #[cfg(test)]
@@ -749,9 +838,78 @@ mod tests {
 
     #[test]
     fn interrupted_and_nonblocking_accepts_are_retryable() {
-        assert!(retry_accept(io::ErrorKind::Interrupted));
-        assert!(retry_accept(io::ErrorKind::WouldBlock));
-        assert!(!retry_accept(io::ErrorKind::InvalidInput));
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::WouldBlock)),
+            AcceptDisposition::WouldBlock
+        );
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from(kind)),
+                AcceptDisposition::RetryImmediate
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::OutOfMemory)),
+            AcceptDisposition::RetryBackoff
+        );
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM, libc::EPROTO] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from_raw_os_error(errno)),
+                AcceptDisposition::RetryBackoff
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::InvalidInput)),
+            AcceptDisposition::Fatal
+        );
+    }
+
+    #[test]
+    fn copy_buffered_transfers_multi_buffer_payload_across_eintr() {
+        struct ChunkedEintrReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            reads: usize,
+        }
+        impl Read for ChunkedEintrReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads % 3 == 0 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                let remaining = self.data.len() - self.pos;
+                if remaining == 0 {
+                    return Ok(0);
+                }
+                let take = remaining.min(buf.len()).min(131_073);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let payload: Vec<u8> = (0..(MAX_RELAY_BUFFER_BYTES * 2 + 12345))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let mut reader = ChunkedEintrReader { data: &payload, pos: 0, reads: 0 };
+        let mut output = Vec::new();
+        let copied = copy_buffered(&mut reader, &mut output, MAX_RELAY_BUFFER_BYTES).unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(output, payload);
+    }
+
+    #[test]
+    fn relay_buffer_bytes_bounds_aggregate_heap_at_high_world_and_stream_counts() {
+        assert_eq!(relay_buffer_bytes(2, 8), MAX_RELAY_BUFFER_BYTES);
+        assert_eq!(relay_buffer_bytes(16, 8), MAX_RELAY_BUFFER_BYTES);
+        assert_eq!(relay_buffer_bytes(2, 64), MAX_RELAY_BUFFER_BYTES);
+        let scaled = relay_buffer_bytes(16, 64);
+        assert!(scaled >= MIN_RELAY_BUFFER_BYTES && scaled < MAX_RELAY_BUFFER_BYTES);
+        assert!(scaled * 2 * 15 * 64 <= RELAY_BUFFER_BUDGET_BYTES);
     }
 
     #[test]

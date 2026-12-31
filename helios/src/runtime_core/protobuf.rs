@@ -176,36 +176,37 @@ fn sampling_ranges(value: wire::SamplingRanges) -> Result<crate::model::Sampling
 
 #[cfg(test)]
 pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_json::Value> {
-    frontend_settings_for(value, false)
+    frontend_settings_for(value, false, false)
 }
 
-pub(super) fn frontend_settings_for(
-    value: wire::FrontendSettings,
-    diffusion: bool,
-) -> Result<serde_json::Value> {
-    let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
-        .map_err(|_| invalid("unsupported prompt encoder"))?;
-    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
-        return Err(invalid(
-            "raw text prompt encoding is only supported for diffusion models",
-        ));
-    }
-    let tokens = required(value.tokenizer, "tokenizer settings")?;
-    if (!diffusion && value.eos_token_ids.is_empty())
-        || value.eos_token_ids.len() > 8
-        || value
-            .eos_token_ids
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != value.eos_token_ids.len()
+pub(super) fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> Result<()> {
+    if (!allow_empty && ids.is_empty())
+        || ids.len() > 8
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
     {
-        return Err(invalid(if diffusion {
+        return Err(invalid(if allow_empty {
             "EOS token IDs must be at most eight distinct values"
         } else {
             "EOS token IDs must be one through eight distinct values"
         }));
     }
+    Ok(())
+}
+
+pub(super) fn frontend_settings_for(
+    value: wire::FrontendSettings,
+    zero_kv: bool,
+    dedicated_transcription: bool,
+) -> Result<serde_json::Value> {
+    let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
+        .map_err(|_| invalid("unsupported prompt encoder"))?;
+    if !zero_kv && !dedicated_transcription && encoder == wire::PromptEncoder::PromptRawText {
+        return Err(invalid(
+            "raw text prompt encoding is only supported for diffusion, encode, or dedicated audio transcription models",
+        ));
+    }
+    let tokens = required(value.tokenizer, "tokenizer settings")?;
+    validate_eos_token_ids(&value.eos_token_ids, zero_kv)?;
     let tokenizer = serde_json::json!({
         "bos_token": tokens.bos_token, "eos_token": tokens.eos_token, "unk_token": tokens.unk_token,
         "sep_token": tokens.sep_token, "pad_token": tokens.pad_token, "cls_token": tokens.cls_token,
@@ -245,6 +246,9 @@ pub(super) fn frontend_settings_for(
                     "image_break_token": config.image_break_token,
                     "image_end_token": config.image_end_token,
                 }}),
+                Profile::SlicedCanvas(config) => serde_json::json!({
+                    "sliced_canvas": sliced_canvas_image_json(&config, false)
+                }),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
                     "max_width_height_ratio": config.max_width_height_ratio,
@@ -283,6 +287,56 @@ pub(super) fn frontend_settings_for(
     }
     Ok(frontend)
 }
+
+pub(super) fn sliced_canvas_image_json(
+    config: &wire::SlicedCanvasImageSettings,
+    summary_only: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    let wire::SlicedCanvasImageSettings {
+        patch_size,
+        spatial_merge_size,
+        scale_resolution,
+        max_slice_nums,
+        position_grid_size,
+        image_mean,
+        image_std,
+        placeholder_text,
+        image_token,
+        image_start_token,
+        image_end_token,
+        slice_start_token,
+        slice_end_token,
+        image_id_start_token,
+        image_id_end_token,
+    } = config;
+    let mut map = serde_json::Map::new();
+    if summary_only {
+        map.insert("profile".into(), serde_json::json!("sliced_canvas"));
+    }
+    map.extend([
+        ("patch_size".into(), serde_json::json!(patch_size)),
+        ("spatial_merge_size".into(), serde_json::json!(spatial_merge_size)),
+        ("scale_resolution".into(), serde_json::json!(scale_resolution)),
+        ("max_slice_nums".into(), serde_json::json!(max_slice_nums)),
+        ("position_grid_size".into(), serde_json::json!(position_grid_size)),
+    ]);
+    if !summary_only {
+        map.extend([
+            ("image_mean".into(), serde_json::json!(image_mean)),
+            ("image_std".into(), serde_json::json!(image_std)),
+            ("placeholder_text".into(), serde_json::json!(placeholder_text)),
+            ("image_token".into(), serde_json::json!(image_token)),
+            ("image_start_token".into(), serde_json::json!(image_start_token)),
+            ("image_end_token".into(), serde_json::json!(image_end_token)),
+            ("slice_start_token".into(), serde_json::json!(slice_start_token)),
+            ("slice_end_token".into(), serde_json::json!(slice_end_token)),
+            ("image_id_start_token".into(), serde_json::json!(image_id_start_token)),
+            ("image_id_end_token".into(), serde_json::json!(image_id_end_token)),
+        ]);
+    }
+    map
+}
+
 fn required<T>(value: Option<T>, name: &str) -> Result<T> {
     value.ok_or_else(|| invalid(format!("missing protobuf {name}")))
 }
@@ -920,6 +974,48 @@ mod tests {
                 default_value: "high".into(),
             }
         );
+    }
+
+    #[test]
+    fn transcription_frontend_survives_core_loading_and_validates() {
+        use crate::model::contract::TranscriptionFrontendContract;
+
+        let wire = wire::TranscriptionFrontend {
+            prompt_template: "audio:{{ 'P' * (audio_samples // 1280) }}{% if prompt %}{{ prompt }}{% endif %}".into(),
+            translation_prompt_template: "translate:{{ 'P' * (audio_samples // 1280) }}".into(),
+            languages: vec!["en".into(), "zh".into()],
+            default_language: "en".into(),
+            default_max_tokens_per_second: 12,
+            default_max_tokens_offset: 32,
+        };
+        let contract = wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                frontend: Some(wire::FrontendContract {
+                    transcription: Some(wire.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded =
+            wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        let config = serving_contract(decoded, 1).unwrap();
+        let transcription: TranscriptionFrontendContract = serde_json::from_value(
+            config["model_contract"]["frontend"]["transcription"].clone(),
+        )
+        .unwrap();
+        transcription.validate().unwrap();
+        assert_eq!(transcription.prompt_template, wire.prompt_template);
+        assert_eq!(
+            transcription.translation_prompt_template,
+            wire.translation_prompt_template
+        );
+        assert_eq!(transcription.languages, vec!["en", "zh"]);
+        assert_eq!(transcription.default_language, "en");
+        assert_eq!(transcription.default_max_tokens_per_second, 12);
+        assert_eq!(transcription.default_max_tokens_offset, 32);
     }
 
     #[test]
@@ -1792,6 +1888,7 @@ mod tests {
                     start: crate::output::tagged::OutputStart::Reasoning,
                     tools: vec![serde_json::json!({"function":{"name":"lookup"}})],
                 },
+                structured_allows_tools: false,
             });
             let mut output = Accumulator::new("core".into());
             let text = format!("plan</think>{payload}");
@@ -2944,9 +3041,23 @@ mod payload_tests {
                 ..Default::default()
             },
             false,
+            false,
         ).is_err());
+        // Dedicated transcription cores accept PromptRawText, while still requiring non-empty eos_token_ids.
+        assert!(frontend_settings_for(raw_frontend.clone(), false, true).is_err());
+        let asr_decoded = frontend_settings_for(
+            wire::FrontendSettings {
+                eos_token_ids: vec![151645],
+                ..raw_frontend.clone()
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(asr_decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+        assert_eq!(asr_decoded["eos_token_ids"], serde_json::json!([151645]));
         // Diffusion cores accept PromptRawText and empty eos_token_ids.
-        let decoded = frontend_settings_for(raw_frontend, true).unwrap();
+        let decoded = frontend_settings_for(raw_frontend, true, false).unwrap();
         assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
         assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
 
@@ -3191,5 +3302,103 @@ mod payload_tests {
         let video_contract_tokens: crate::model::contract::ImageTokenLayout =
             serde_json::from_value(serde_json::to_value(&video_tokens_rt).unwrap()).unwrap();
         assert_eq!(video_contract_tokens.video_feature_token, Some(248_057));
+    }
+
+    #[test]
+    fn encode_contract_wire_tags_and_mode_round_trip_with_legacy_compatibility() {
+        use prost::Message as _;
+
+        assert_eq!(wire::GraphOperation::Encode as i32, 19);
+        assert_eq!(wire::OutputKind::EmbeddingF32 as i32, 10);
+        assert_eq!(wire::OutputKind::ScoreF32 as i32, 11);
+        assert_eq!(wire::ValueSource::SharedPrefixLength as i32, 53);
+        assert_eq!(crate::model::contract::GraphOperation::Encode as i32, 19);
+        assert_eq!(crate::model::contract::OutputKind::EmbeddingF32 as i32, 10);
+        assert_eq!(crate::model::contract::OutputKind::ScoreF32 as i32, 11);
+        assert_eq!(crate::model::contract::ValueSource::SharedPrefixLength as i32, 53);
+
+        let encode_fe = wire::EncodeFrontendContract {
+            single_prefix_tokens: vec![0],
+            single_suffix_tokens: vec![2],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: "Retrieve relevant passages.".into(),
+            allow_pretokenized: true,
+        };
+        let model = wire::ModelContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 250_002,
+            graphs: vec![wire::GraphContract {
+                graph: "encode_b1_t64_p64".into(),
+                kind: wire::GraphOperation::Encode as i32,
+                inputs: vec![wire::ValueBinding {
+                    buffer: "shared_prefix_length".into(),
+                    source: wire::ValueSource::SharedPrefixLength as i32,
+                    indexing: wire::InputIndexing::Scalar as i32,
+                    ..Default::default()
+                }],
+                outputs: vec![wire::OutputBinding {
+                    buffer: "emb_out".into(),
+                    kind: wire::OutputKind::EmbeddingF32 as i32,
+                    rate_hz: 0,
+                    default_variant: true,
+                }],
+                ..Default::default()
+            }],
+            frontend: Some(wire::FrontendContract {
+                encode: Some(encode_fe),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::core::schema::contract_mode(&model),
+            crate::core::schema::ContractMode::Encode
+        );
+        assert!(crate::core::schema::is_encode_contract(&model));
+        assert!(crate::core::schema::is_zero_kv_contract(&model));
+
+        let restored = wire::ModelContract::decode(model.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, model);
+        let decoded_fe: crate::model::contract::FrontendContract = serde_json::from_value(
+            serde_json::to_value(restored.frontend.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let enc = decoded_fe.encode.unwrap();
+        assert_eq!(enc.single_prefix_tokens, vec![0]);
+        assert_eq!(enc.pair_doc_prefix_tokens, vec![2, 2]);
+        assert_eq!(enc.default_instruction, "Retrieve relevant passages.");
+        assert!(enc.allow_pretokenized);
+
+        // Encode deployments allow omitted sampling_defaults and raw text frontend.
+        let core_body = payload::CoreBody {
+            frontend: Some(wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                prompt_encoder: wire::PromptEncoder::PromptRawText as i32,
+                ..Default::default()
+            }),
+            sampling_defaults: None,
+            ..Default::default()
+        };
+        let encode_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120-encode".into(),
+            architecture: vec![12, 0],
+            ranks: vec![payload::RankCommitment {
+                rank: 0,
+                body_digest: vec![0x22; 32],
+            }],
+            contract: Some(wire::ServingContract {
+                model_contract: Some(model),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &encode_dep, &mut catalog).unwrap();
+        let raw_fe = frontend_settings_for(core_body.frontend.unwrap(), true, false).unwrap();
+        assert_eq!(raw_fe["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
     }
 }

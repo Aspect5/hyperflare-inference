@@ -10,7 +10,7 @@ use crate::{
     execution::{CompletionRecord, FrameCompletion},
     frontend::{Asset, Frontend, FrontendAssets},
     model::PromptData,
-    scheduler::SchedulerLimits,
+    scheduler::{PUBLICATION_BUILDS, SchedulerLimits},
 };
 use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
@@ -27,6 +27,10 @@ mod responses_websocket_tests;
 
 #[path = "grpc_server_tests.rs"]
 mod grpc_server_tests;
+
+#[cfg(unix)]
+#[path = "disagg_tests.rs"]
+mod disagg_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -179,17 +183,23 @@ impl Fixture {
     }
 
     fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
-        let manifest = crate::model::testing::manifest(&self.config);
+        self.worker_with_manifest(receiver, &crate::model::testing::manifest(&self.config))
+    }
+
+    fn worker_with_manifest(
+        &self,
+        receiver: mpsc::Receiver<WorkerMessage>,
+        manifest: &ExecutionManifest,
+    ) -> Worker<'_> {
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
             self.config.limits,
-            crate::model::scheduler_capabilities_with_manifest(&self.config, &manifest).unwrap(),
+            crate::model::scheduler_capabilities_with_manifest(&self.config, manifest).unwrap(),
         ).unwrap();
-        let mut graphs = manifest.graphs.clone();
-        for graph in &mut graphs {
-            graph.estimated_duration_ns = 1000;
-        }
-        scheduler.measured_graph_durations(&graphs).unwrap();
+        scheduler
+            .advance_to(super::super::observation::monotonic_ns())
+            .unwrap();
+        scheduler.measured_graph_durations(&manifest.graphs).unwrap();
         let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
             &self.config,
@@ -200,13 +210,10 @@ impl Fixture {
             receiver,
             admin_rx,
             Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            Arc::new(Mutex::new(SleepRuntimeState::default())),
             4,
         );
-        worker.inputs = Some(
-            crate::model::Inputs::new(&self.config, &crate::model::testing::manifest(&self.config))
-                .unwrap(),
-        );
+        worker.inputs = Some(crate::model::Inputs::new(&self.config, manifest).unwrap());
         worker
     }
 
@@ -247,6 +254,9 @@ impl Fixture {
             cache_salt: None,
             grammar: None,
             tml_guard: None,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         }
     }
 
@@ -282,6 +292,7 @@ impl Fixture {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup: true,
+                image_slot_required: None,
                 readmitted: false,
                 prompt_score_end: 0,
                 prompt_scored: 0,
@@ -294,10 +305,13 @@ impl Fixture {
                 restore_wait: RestoreWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                handoff_reply: Mutex::new(None),
+                ephemeral_branch_salt: None,
             },
             Generation {
                 events: receiver,
                 _capacity: None,
+                _handoff_pipeline: None,
                 admission: admitted,
                 admission_resolved: false,
                 first_token: Some(first_token_ready),
@@ -308,6 +322,98 @@ impl Fixture {
             },
         )
     }
+}
+
+#[test]
+fn gpu_prefix_histogram_counts_first_admission_after_image_capacity_rollbacks() {
+    // One occupied image slot, or two image slots with the only window snapshot occupied.
+    for (slots, images) in [(1, 1), (2, 2)] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 2;
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: slots,
+            features_per_request: 16,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 0,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let feature = fixture.config.contract.frontend.image_tokens.as_ref().unwrap().feature_token;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        unpinned_checkpoint(&mut worker, 0, 1);
+        worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+        let before = worker.scheduler.stats();
+        let image = |suffix| {
+            let (mut incoming, generation) = fixture.incoming(vec![0; 96], 1);
+            // Distinct prompts keep the second request out of the shared-prompt fanout group.
+            incoming.prompt.tokens[95] = suffix;
+            for index in 0..images {
+                let start = 10 + index * 32;
+                for offset in 0..16 {
+                    incoming.prompt.tokens[start + offset] = feature;
+                    incoming.prompt.data.vision_token_indices[start + offset] =
+                        (16 * index + offset) as i32;
+                }
+                incoming.prompt.conditioned_inputs.push(described_image(
+                    start..start + 16,
+                    16 * index..16 * (index + 1),
+                ));
+                incoming.prompt.conditioning.push(ConditioningEvent {
+                    position: start as u64,
+                    identity: [start as u8; 32],
+                });
+            }
+            (incoming, generation)
+        };
+        let (first, owner) = image(1);
+        let (waiting, _waiting) = image(2);
+        let (text, _text) = fixture.incoming(vec![3; 8], 1);
+        sender.send(WorkerMessage::Text(vec![first, waiting, text])).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 1);
+        assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))));
+        // Admitting text changes capacity and wakes the waiting image once. The retry repeats
+        // its prefix lookup only while an image slot is free.
+        let retries = u64::from(slots > 1);
+        let stats = worker.scheduler.stats();
+        assert_eq!(stats.cache_lookups - before.cache_lookups, 3 + retries);
+        assert_eq!(stats.host_lookups - before.host_lookups, 3 + retries);
+        assert_eq!(stats.cache_hits - before.cache_hits, 2 + retries);
+        let report = worker.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"0\"} 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"1\"} 2\n"));
+
+        drop(owner);
+        let _ = worker.admit().unwrap();
+        assert!(worker.pending.is_empty());
+        let report = worker.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 3\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 2\n"));
+    }
+}
+
+#[test]
+fn gpu_prefix_histogram_excludes_prompt_scoring_without_a_lookup() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+    let (mut request, _generation) = fixture.incoming(vec![0, 1], 1);
+    request.prompt.prompt_logprobs = true;
+    request.prompt_score_end = 2;
+    sender.send(WorkerMessage::Text(vec![request])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.metrics.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.scheduler.stats().cache_lookups, 0);
+    assert!(worker.metrics.render().contains("flare_admission_gpu_prefix_tokens_count 0\n"));
 }
 
 #[test]
@@ -663,6 +769,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
                 tools: vec![],
             },
             control_tokens: vec![(close, close_text.into())],
+            structured_allows_tools: false,
         }),
     }
 }
@@ -1016,6 +1123,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                     (text_tok, "<|content_text|>".into()),
                     (end_tok, "<|end_message|>".into()),
                 ],
+                structured_allows_tools: false,
             }),
         }
     };
@@ -2062,6 +2170,9 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
         (request.phase, request.reused_prompt_tokens()),
         (RequestPhase::Restore, 13)
     );
+    let report = worker.metrics.render();
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 13\n"));
     assert!(matches!(
         generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -2112,6 +2223,28 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     worker.close_store(&mut shutdown);
     assert!(shutdown.drained);
     assert!(shutdown.error.is_none());
+}
+
+fn assert_draft_aliases(text: &str, offered: &[u64], accepted: &[u64]) {
+    let offered_total = offered.iter().sum::<u64>();
+    let accepted_total = accepted.iter().sum::<u64>();
+    for (name, expected) in [
+        ("flare_draft_request_rounds_total", offered[0]),
+        ("flare_verification_draft_tokens_total", offered_total),
+        ("flare_accepted_draft_tokens_total", accepted_total),
+        ("vllm:spec_decode_num_drafts_total", offered[0]),
+        ("vllm:spec_decode_num_draft_tokens_total", offered_total),
+        ("vllm:spec_decode_num_verified_tokens_total", offered_total),
+        ("vllm:spec_decode_num_accepted_tokens_total", accepted_total),
+    ] {
+        assert!(text.contains(&format!("\n{name} {expected}\n")), "{name}");
+    }
+    assert!(!text.contains("vllm:spec_decode_num_draft_tokens_per_pos_total"));
+    let prefix = "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"";
+    assert_eq!(text.matches(prefix).count(), accepted.len());
+    for (pos, &count) in accepted.iter().enumerate() {
+        assert!(text.contains(&format!("{prefix}{pos}\"}} {count}\n")), "accepted {pos}");
+    }
 }
 
 #[test]
@@ -2170,7 +2303,9 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     assert_eq!(fixture.metrics.snapshot(true).generated_tokens, 1);
     assert_eq!(fixture.metrics.snapshot(true).verification_rounds, 0);
     assert_eq!(fixture.metrics.snapshot(true).verification_drafts, 0);
+    assert!(!fixture.metrics.render().contains("vllm:spec_decode_"));
     worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_draft_aliases(&fixture.metrics.render(), &[1, 1, 1], &[1, 1, 0]);
     let profile = worker
         .scheduler
         .request(step.lanes[0].request)
@@ -2188,6 +2323,164 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     );
     assert_eq!(metrics.verify_steps, 1);
     assert_eq!(metrics.draft_steps, 3);
+}
+
+#[test]
+fn speculative_aliases_exclude_cancelled_lanes_and_device_errors() {
+    for status in [1, 2, 3] {
+        let mut fixture = Fixture::new();
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        let graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        fixture.metrics = Arc::new(
+            super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+                .with_speculation(&fixture.config, &graphs),
+        );
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, generation) = fixture.incoming(vec![0; 4], 16);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        let slot = step.lanes[0].request.slot as usize;
+        let mut frame = speculative_burst_frame(&worker, &step, 4, slot, 4, 1, &[1, 2], status == 2);
+        if status == 3 {
+            let record = &mut frame.records[slot];
+            record.status = 3;
+            record.error_code = 1;
+            record.consumed_tokens = 4;
+            record.generated_tokens = 1;
+            record.token_id = -1;
+            let vector = record.vector.as_mut().unwrap();
+            vector.emitted_count = 0;
+            vector.accepted_drafts = 0;
+            vector.tokens.fill(-1);
+        } else {
+            generation.cancel();
+            assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+            assert!(worker.scheduler.request(step.lanes[0].request).is_err());
+        }
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        let text = worker.metrics.render();
+        assert_draft_aliases(&text, &[0; 7], &[0; 7]);
+        assert!(text.contains("flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 1\n"));
+    }
+}
+
+#[test]
+fn speculative_aliases_exclude_trailing_frame_after_latched_device_error() {
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    let graphs = crate::model::testing::manifest(&fixture.config).graphs;
+    fixture.metrics = Arc::new(
+        super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+            .with_speculation(&fixture.config, &graphs),
+    );
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _generation) = fixture.incoming(vec![0; 4], 16);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    // Pipeline two speculative frames so frame 1 latches live.error_code while
+    // frame 2 is already in flight and completes with status 1 and non-zero drafts.
+    let step1 = planned(&mut worker, GraphKind::Speculative, 4);
+    let step2 = planned(&mut worker, GraphKind::Speculative, 5);
+    let slot = step1.lanes[0].request.slot as usize;
+    let mut frame1 = speculative_burst_frame(&worker, &step1, 4, slot, 4, 1, &[1, 2], false);
+    {
+        let record = &mut frame1.records[slot];
+        record.status = 3;
+        record.error_code = 1;
+        record.consumed_tokens = 4;
+        record.generated_tokens = 1;
+        record.token_id = -1;
+        let vector = record.vector.as_mut().unwrap();
+        vector.emitted_count = 0;
+        vector.accepted_drafts = 0;
+        vector.tokens.fill(-1);
+    }
+    let frame2 = speculative_burst_frame(&worker, &step2, 5, slot, 6, 3, &[3, 4], false);
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+    assert!(
+        worker
+            .scheduler
+            .request(step1.lanes[0].request)
+            .unwrap()
+            .error_code
+            .is_some()
+    );
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    let text = worker.metrics.render();
+    assert_draft_aliases(&text, &[0; 7], &[0; 7]);
+}
+
+#[test]
+fn mixed_speculative_aliases_clip_partial_lanes_and_skip_terminal_noops() {
+    for (limit, emitted) in [(16, 3), (4, 3), (16, 0)] {
+        let mut fixture = Fixture::new();
+        fixture.config.prepared_sequence_tokens = 256;
+        fixture.config.limits.max_sequence_tokens = 256;
+        fixture.config.limits.prefill_chunk_size = 256;
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        let manifest = crate::model::testing::mixed_manifest(&mut fixture.config, 8);
+        fixture.metrics = Arc::new(
+            super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+                .with_speculation(&fixture.config, &manifest.graphs),
+        );
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 4], limit);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker_with_manifest(receiver, &manifest);
+        worker.scheduler.enable_speculation(&[1, 8]).unwrap();
+        worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+        worker.scheduler.mixed_graphs(&[(2, 8, 64)]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        let prefill = worker.scheduler.phase_plan(GraphKind::Prefill, None);
+        worker.reserve_and_pack(&prefill, Fence(2)).unwrap();
+        let frame = completion(&worker, &prefill, 2, Some(0));
+        worker.complete(GraphKind::Prefill, frame).unwrap();
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let step = planned(&mut worker, GraphKind::Mixed, 4);
+        assert_eq!(step.lane_kind(0), GraphKind::Speculative);
+        assert_eq!(step.lanes[0].tokens, if limit == 4 { 3 } else { 8 });
+        let mut frame = completion(&worker, &step, 4, None);
+        let record = &mut frame.records[step.lanes[0].request.slot as usize];
+        record.consumed_tokens = 4 + emitted;
+        record.generated_tokens = 1 + emitted;
+        record.status = if emitted == 0 || limit == 4 { 2 } else { 1 };
+        record.token_id = if emitted == 0 { -1 } else { 1 };
+        let mut tokens = vec![-1; fixture.config.completion_token_capacity];
+        tokens[..emitted as usize].fill(1);
+        record.vector = Some(crate::execution::TokenVector {
+            verification_width: 8,
+            offered_drafts: 7,
+            accepted_drafts: emitted,
+            emitted_count: emitted,
+            draft_cache_consumed: -1,
+            tokens,
+            ..Default::default()
+        });
+        worker.complete(GraphKind::Mixed, frame).unwrap();
+        let text = worker.metrics.render();
+        if emitted == 0 {
+            assert_draft_aliases(&text, &[0; 7], &[0; 7]);
+        } else if limit == 4 {
+            assert_draft_aliases(&text, &[1, 1, 0, 0, 0, 0, 0], &[1, 1, 0, 0, 0, 0, 0]);
+        } else {
+            assert_draft_aliases(&text, &[1; 7], &[1, 1, 1, 0, 0, 0, 0]);
+        }
+    }
 }
 
 fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
@@ -2248,7 +2541,7 @@ fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>)
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -2311,6 +2604,8 @@ fn packed_sampling_seed_for_text_is_independent_of_audio_outputs() {
                 channels: 2,
                 max_samples_per_step: 64,
                 streaming: false,
+                diffusion: true,
+                patch_tokens: 1,
                 default_variant: true,
             });
         }
@@ -2432,6 +2727,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     );
     assert_eq!((metrics.accepted_drafts, metrics.draft_rounds), (0, 2));
     assert_eq!((metrics.draft_steps, metrics.verify_steps), (7, 1));
+    assert_draft_aliases(&worker.metrics.render(), &[2, 1, 1, 1, 1], &[0; 5]);
     let start = std::time::Instant::now();
     let mut history = super::super::dashboard::History::new(start, Default::default());
     history.sample(start + std::time::Duration::from_secs(1), metrics);
@@ -2547,6 +2843,8 @@ struct FakeStore {
     close_panics: bool,
     close_calls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
+    /// Optional live host-residency oracle overriding `HostStore::has_confirmed_host_copy`.
+    live_host_copies: Option<std::collections::HashSet<crate::cache::PrefixKey>>,
     /// Shares prefixes through a pool: lookups begin at arrival and evictions are reported.
     pooled: bool,
     /// Token counts of the histories `begin_lookup` received.
@@ -2578,6 +2876,11 @@ struct FakeStore {
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
     inbound_rate: f64,
     active_inbound_rate: f64,
+    scope_id: Option<[u8; 32]>,
+    pool_ready: bool,
+    handoff_puts: Vec<(flare_selene::PublishedCheckpoint, flare_selene::HandoffPutOptions)>,
+    direct_hits: Vec<(crate::cache::PrefixKey, u64, bool)>,
+    direct_hit: Option<flare_selene::HostHit>,
 }
 
 impl FakeStore {
@@ -2602,6 +2905,7 @@ impl FakeStore {
             close_panics: false,
             close_calls: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
+            live_host_copies: None,
             pooled: false,
             begun: Vec::new(),
             begun_residents: Vec::new(),
@@ -2621,11 +2925,49 @@ impl FakeStore {
             retry_slabs_ready: None,
             inbound_rate: 0.0,
             active_inbound_rate: 0.0,
+            scope_id: None,
+            pool_ready: false,
+            handoff_puts: Vec::new(),
+            direct_hits: Vec::new(),
+            direct_hit: None,
         }
     }
 }
 
 impl flare_selene::HostStore for FakeStore {
+    fn pool_scope_id(&self) -> Option<[u8; 32]> {
+        self.scope_id
+    }
+    fn pool_ready(&self) -> bool {
+        self.pool_ready
+    }
+    fn store_handoff(
+        &mut self,
+        checkpoint: &flare_selene::PublishedCheckpoint,
+        options: flare_selene::HandoffPutOptions,
+    ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+        self.handoff_puts.push((checkpoint.clone(), options));
+        self.store(checkpoint)
+    }
+    fn direct_manager_hit(
+        &mut self,
+        history: Arc<dyn flare_selene::History + Send + Sync>,
+        key: crate::cache::PrefixKey,
+        resident: u64,
+        ephemeral: bool,
+    ) -> Option<flare_selene::HostHit> {
+        self.direct_hits.push((key, resident, ephemeral));
+        self.direct_hit.clone().filter(|hit| {
+            hit.key == key
+                && history.key_at(hit.consumed_tokens) == Some(key)
+                && hit.consumed_tokens > resident
+        })
+    }
+    fn has_confirmed_host_copy(&self, key: crate::cache::PrefixKey) -> Option<bool> {
+        self.live_host_copies
+            .as_ref()
+            .map(|copies| copies.contains(&key))
+    }
     fn reused(&mut self, key: crate::cache::PrefixKey) {
         self.reused.push(key);
     }
@@ -3133,6 +3475,9 @@ fn a_gpu_hit_refreshes_the_host_record_at_admission() {
     let _ = worker.admit().unwrap();
     assert!(worker.active[0].is_some());
     assert_eq!(fake_store(&mut worker).reused, [key]);
+    let stats = worker.scheduler.stats();
+    assert_eq!(stats.host_lookups, 1);
+    assert_eq!(stats.host_lookup_tokens, 70 - 64);
 }
 
 fn two_prompt_store(identity: [u8; 32]) -> flare_selene::memory::MemoryStore {
@@ -3371,6 +3716,7 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.pending.len(), 2);
         assert_eq!(worker.scheduler.stats().host_lookups, 0);
+        assert_eq!(worker.scheduler.stats().host_lookup_tokens, 0);
         assert!(fake_store(&mut worker).fetched.is_empty());
         for incoming in &worker.pending {
             assert!(incoming.restore_wait.started.is_some());
@@ -3396,6 +3742,7 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
             assert!(active.incoming.restore_wait.started.is_none());
         }
         assert_eq!(worker.scheduler.stats().host_lookups, 2);
+        assert_eq!(worker.scheduler.stats().host_lookup_tokens, 2 * 70);
         assert_eq!(worker.scheduler.stats().inbound_waiting, 2);
         let store = fake_store(&mut worker);
         assert_eq!(store.fetched.len(), 1);
@@ -3436,6 +3783,7 @@ fn host_restore_wait_expires_without_a_resource_change() {
         active.incoming.host_lookup_outcome,
         Some(crate::offload::LookupOutcome::CapacityRejected)
     ));
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 70);
     assert!(fake_store(&mut worker).fetched.is_empty());
 }
 
@@ -3468,6 +3816,7 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
     assert!(worker.pending[0].restore_wait.retry_at.is_some());
     // Lookup count reflects `first` (Admitted) + `unrelated` (NoMatch), not the deferred `second`.
     assert_eq!(worker.scheduler.stats().host_lookups, 2);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 2 * 70);
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     assert!(worker.active.iter().flatten().any(|a| a.incoming.prompt.tokens == vec![2; 70]));
 
@@ -3487,6 +3836,7 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
     assert_eq!(fake_store(&mut worker).fetched.len(), 2);
     assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
     assert_eq!(worker.scheduler.stats().host_lookups, 3);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 3 * 70);
     let restored = worker
         .active
         .iter()
@@ -3518,6 +3868,7 @@ fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert_eq!(worker.scheduler.stats().host_lookups, 0);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 0);
 
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
     worker.pending[0].restore_wait.started = Some(expired);
@@ -3534,6 +3885,7 @@ fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
         Some(crate::offload::LookupOutcome::EnqueueRejected)
     ));
     assert_eq!(worker.scheduler.stats().host_lookups, 1);
+    assert_eq!(worker.scheduler.stats().host_lookup_tokens, 70);
     assert!(fake_store(&mut worker).fetched.is_empty());
 }
 
@@ -3568,7 +3920,10 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-    let (first, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    unpinned_checkpoint(&mut worker, 0, 8);
+    let (first, _g0, mut hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    hit.resident_tokens = 8;
+    hit.chain.resident_tokens = 8;
     let (second, _g1) = fixture.incoming(vec![0; 70], 4);
     let mut store = FakeStore::new(Some(hit));
     store.max_inbound = Some(1);
@@ -3593,6 +3948,10 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
         waiter.incoming.host_lookup_outcome,
         Some(crate::offload::LookupOutcome::Admitted)
     ));
+    let report = worker.metrics.render();
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 16\n"));
+    assert!(report.contains("flare_admission_gpu_prefix_tokens_bucket{le=\"1\"} 0\n"));
 }
 
 #[test]
@@ -3877,6 +4236,9 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
             (RequestPhase::Initialize, 0, 0)
         );
         assert_eq!(fixture.metrics.admitted.load(Ordering::Relaxed), 1);
+        let report = fixture.metrics.render();
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 0\n"));
         assert_eq!(worker.scheduler.stats().inbound_waiting, 0);
         advance(&mut worker, GraphKind::Init, 1, None);
         advance(&mut worker, GraphKind::Prefill, 2, None);
@@ -4264,14 +4626,8 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     worker.attach_store(Some(Box::new(store)));
     let (mut incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     incoming.prompt_score_end = 70;
-    let stats = worker.scheduler.stats();
-    incoming.blocked = Some(AdmissionBlock::Capacity((
-        worker.scheduler.completed(),
-        stats.free_pages,
-        worker.scheduler.free_writable_page_count(),
-        stats.free_snapshots,
-        stats.free_slots,
-        worker.scheduler.free_audio_slot_count(),
+    incoming.blocked = Some(AdmissionBlock::Capacity(AdmissionResources::snapshot(
+        &worker.scheduler,
     )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
@@ -4483,15 +4839,7 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
     }
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 3);
-    let stats = worker.scheduler.stats();
-    let resources = (
-        worker.scheduler.completed(),
-        stats.free_pages,
-        worker.scheduler.free_writable_page_count(),
-        stats.free_snapshots,
-        stats.free_slots,
-        worker.scheduler.free_audio_slot_count(),
-    );
+    let resources = AdmissionResources::snapshot(&worker.scheduler);
     for incoming in &worker.pending {
         assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
         incoming
@@ -4913,8 +5261,11 @@ fn group_runtime(
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller: Arc::new(Mutex::new(None)),
-            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
+            balloon_cancel: Arc::new(AtomicBool::new(false)),
+            balloon_transitioning: Arc::new(AtomicBool::new(false)),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            promotion_epoch: Arc::new(AtomicU64::new(0)),
             config: Arc::new(fixture.config.clone()),
             diffusion_catalog: None,
             event_capacity: 16,
@@ -5504,8 +5855,11 @@ fn http_state_for_manifest(
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -5543,6 +5897,7 @@ fn http_state_for_manifest(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -6907,7 +7262,7 @@ async fn http_disconnect_while_waiting_cancels_queued_generation() {
 }
 
 #[tokio::test]
-async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
+async fn authenticated_routes_accept_bearer_or_x_api_key_without_generation_admission() {
     use std::io::{Read, Write};
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, Some("serving-key".into()));
@@ -6925,12 +7280,40 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
         for (method, path, body) in [
             ("GET", "/api/tags", ""),
             ("POST", "/api/show", r#"{"model":"discovery-model"}"#),
+            ("GET", "/v1/models", ""),
+            ("GET", "/v1/sleep", ""),
         ] {
             for (auth, expected) in [
                 ("", 401),
                 ("Authorization: Bearer wrong-key\r\n", 401),
-                ("x-api-key: serving-key\r\n", 401),
+                ("x-api-key: wrong-key\r\n", 401),
+                ("Authorization: Basic serving-key\r\n", 401),
+                (
+                    "Authorization: Basic serving-key\r\nx-api-key: serving-key\r\n",
+                    401,
+                ),
+                (
+                    "Authorization: Bearer wrong-key\r\nx-api-key: serving-key\r\n",
+                    401,
+                ),
+                (
+                    "Authorization: Bearer serving-key\r\nx-api-key: wrong-key\r\n",
+                    401,
+                ),
+                (
+                    "Authorization: Bearer serving-key\r\nAuthorization: Bearer wrong-key\r\n",
+                    401,
+                ),
+                (
+                    "x-api-key: serving-key\r\nx-api-key: wrong-key\r\n",
+                    401,
+                ),
+                ("x-api-key: serving-key\r\n", 200),
                 ("Authorization: Bearer serving-key\r\n", 200),
+                (
+                    "Authorization: Bearer serving-key\r\nx-api-key: serving-key\r\n",
+                    200,
+                ),
             ] {
                 let mut stream = std::net::TcpStream::connect(address).unwrap();
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -6943,14 +7326,18 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
                 stream.read_to_string(&mut response).unwrap();
                 let (head, body) = response.split_once("\r\n\r\n").unwrap();
                 let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-                assert_eq!(status, expected, "{path}: {body}");
+                assert_eq!(status, expected, "{path} ({auth:?}): {body}");
                 let value: serde_json::Value = serde_json::from_str(body).unwrap();
-                if status == 200 {
-                    if path == "/api/tags" {
-                        assert_eq!(value["models"][0]["model"], "discovery-model");
-                    } else {
-                        assert_eq!(value["model_info"]["general.name"], "discovery-model");
-                    }
+                if status == 401 {
+                    assert_eq!(value["error"]["type"], "authentication_error", "{path}: {body}");
+                } else if path == "/api/tags" {
+                    assert_eq!(value["models"][0]["model"], "discovery-model");
+                } else if path == "/api/show" {
+                    assert_eq!(value["model_info"]["general.name"], "discovery-model");
+                } else if path == "/v1/models" {
+                    assert_eq!(value["data"][0]["id"], "discovery-model");
+                } else if path == "/v1/sleep" {
+                    assert_eq!(value["is_sleeping"], false);
                 }
             }
         }
@@ -7009,7 +7396,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     use std::io::{Read, Write};
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, Some("serving-key".into()));
-    state.runtime.metrics().progress(10, 3, 0, 0, 0, 0);
+    state.runtime.metrics().progress(10, 3, 0, &[]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = super::super::router(state.clone(), &[], 65536);
@@ -7693,8 +8080,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 is_sleeping: true,
                 level: Some(level.as_u8()),
                 reclaimed_bytes: 1024,
-                kept_mapped_bytes: 0,
-                host_backup_bytes: 0,
+                ..Default::default()
             };
             Ok(crate::execution::SleepOutcome {
                 level: level.as_u8(),
@@ -7810,6 +8196,8 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 &mut executor,
                 crate::execution::SleepLevel::Level1,
                 Duration::from_secs(5),
+                None,
+                None,
             )
             .unwrap();
         completer.join().unwrap();
@@ -7864,6 +8252,8 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 &mut executor,
                 crate::execution::SleepLevel::Level1,
                 Duration::from_secs(5),
+                None,
+                None,
             )
             .unwrap_err();
         assert!(
@@ -7941,6 +8331,8 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
                 &mut executor,
                 crate::execution::SleepLevel::Level1,
                 Duration::from_secs(5),
+                None,
+                None,
             )
             .unwrap_err();
         assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
@@ -8322,6 +8714,9 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
     };
     let _generation = runtime.generate(prompt).unwrap();
 
@@ -8513,7 +8908,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -8724,6 +9119,7 @@ fn unpinned_checkpoint(
                 consumed_tokens: end as u64,
                 pages,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();
@@ -8888,6 +9284,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
                 consumed_tokens: 64,
                 pages: 1,
                 split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();
@@ -9022,10 +9419,13 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
         worker.service_store().unwrap();
         assert_eq!(pins(&worker, id), 0);
         assert_eq!(worker.deferred_stores, [(id, reason)]);
+        let builds = PUBLICATION_BUILDS.get();
         assert!(!worker.service_store().unwrap());
+        assert_eq!(PUBLICATION_BUILDS.get() - builds, 0, "deferred {reason:?}");
         assert_eq!(fake_store(&mut worker).stored.len(), 1);
         fake_store(&mut worker).progress += 1;
         worker.service_store().unwrap();
+        assert_eq!(PUBLICATION_BUILDS.get() - builds, 1, "retrying {reason:?}");
         assert!(worker.deferred_stores.is_empty());
         assert_eq!(pins(&worker, id), 1);
         assert_eq!(
@@ -9264,6 +9664,7 @@ fn offload_gate_urgency_releases_after_background_demotion_without_host_store() 
     worker.kv_migration = Some(InFlightKvMigration::Demotion {
         batch,
         priority: crate::offload::OffloadPriority::Background,
+        balloon_resize_id: None,
     });
     let (mut waiting, _generation) = fixture.incoming(vec![5; 64], 1);
     waiting.blocked = Some(AdmissionBlock::KvMigration);
@@ -9607,10 +10008,13 @@ fn local_copyout_defers_without_a_pin_until_pending_admission_headroom_returns()
     assert_eq!(pins(&worker, id), 0);
     assert_eq!(worker.deferred_copyouts, [id]);
     assert_eq!(fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed), 1);
+    let builds = PUBLICATION_BUILDS.get();
     assert!(!worker.service_store().unwrap());
+    assert_eq!(PUBLICATION_BUILDS.get() - builds, 0);
     assert_eq!(fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed), 1);
     worker.pending.clear();
     assert!(worker.service_store().unwrap());
+    assert_eq!(PUBLICATION_BUILDS.get() - builds, 1);
     assert_eq!(fake_store(&mut worker).stored.len(), 1);
     assert_eq!(pins(&worker, id), 1);
     assert!(worker.deferred_copyouts.is_empty());
@@ -10208,6 +10612,11 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
 
         // Frame 2 completes cleanly: no extra events, no snapshot, pages reclaimed.
         worker.complete(GraphKind::Speculative, frame2).unwrap();
+        let text = worker.metrics.render();
+        assert_draft_aliases(&text, &[1; 7], &[1, 1, 1, 0, 0, 0, 0]);
+        assert!(text.contains("flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 2\n"));
+        assert!(text.contains("\nflare_generated_tokens_total 5\n"));
+        assert!(text.contains("\nflare_emitted_tokens_total 3\n"));
         assert!(generation.events.try_recv().is_err());
         assert!(worker.plan().unwrap().0.is_none());
         assert!(worker.scheduler.free_page_count() > free_while_active);
@@ -10248,6 +10657,7 @@ fn reasoning_output_config(
             start,
             tools: vec![],
         },
+        structured_allows_tools: false,
     }
 }
 
@@ -10670,7 +11080,7 @@ fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -12186,7 +12596,7 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         receiver,
         admin_rx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     assert_eq!(
@@ -13113,7 +13523,8 @@ fn worker_for_http_state<'a>(
     stop: &'a AtomicBool,
     receiver: mpsc::Receiver<WorkerMessage>,
 ) -> Worker<'a> {
-    let config = state.runtime.config();
+    let model = state.runtime.as_text().unwrap();
+    let config = model.config();
     let manifest = crate::model::testing::manifest(config);
     let mut scheduler = RequestScheduler::new(
         config.identity,
@@ -13135,8 +13546,8 @@ fn worker_for_http_state<'a>(
         scheduler,
         receiver,
         admin_rx,
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        model.sleep_controller.clone(),
+        model.sleep_state.clone(),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
@@ -16372,8 +16783,9 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
 
     let (sender, _rx) = mpsc::sync_channel(4);
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
-    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let sleep_transitioning = Arc::new(AtomicBool::new(false));
+    let promotion_epoch = Arc::new(AtomicU64::new(0));
     let model = ModelRuntime {
         sender,
         admin_tx,
@@ -16381,7 +16793,10 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: sleep_state.clone(),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: sleep_transitioning.clone(),
+        promotion_epoch: promotion_epoch.clone(),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 16,
@@ -16397,20 +16812,37 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         has_grammar_delivery: false,
     };
 
+    // Intentional PromotionEpochGuard (odd epoch) tolerates Draining/Idle without setting
+    // sleep_or_transitioning() (so requests still queue) while keeping fatal faults fatal.
+    state.store(ChannelState::Idle as u32, Ordering::Release);
+    assert!(!model.healthy());
+    {
+        let _promo_guard = PromotionEpochGuard::new(Some(&promotion_epoch));
+        assert_eq!(promotion_epoch.load(Ordering::Acquire) & 1, 1);
+        assert!(model.healthy());
+        assert!(!model.sleep_or_transitioning());
+        state.store(ChannelState::FailedDrain as u32, Ordering::Release);
+        assert!(!model.healthy());
+        state.store(ChannelState::Stopped as u32, Ordering::Release);
+        assert!(!model.healthy());
+    }
+    assert_eq!(promotion_epoch.load(Ordering::Acquire) & 1, 0);
+    state.store(ChannelState::Running as u32, Ordering::Release);
+
     // Running is healthy in both awake and paused checks.
     assert!(check_async_transfers_health(&fixture.metrics).is_ok());
     assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
     assert!(model.healthy());
 
     // Draining and Idle fail the awake check but stay healthy while sleep_transitioning is set
-    // (before sleep_state.is_sleeping becomes true) and while is_sleeping is true.
+    // (before the worker publishes sleep) and while is_sleeping is true.
     for paused_state in [ChannelState::Draining, ChannelState::Idle] {
         state.store(paused_state as u32, Ordering::Release);
         assert!(check_async_transfers_health(&fixture.metrics).is_err());
         assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
         assert!(!model.healthy());
         {
-            let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+            let _guard = VmmTransitionGuard::new(Some(&sleep_transitioning));
             assert!(model.healthy());
             let err = model
                 .generate(Fixture::prompt_for(vec![1], 1, PromptData::default()))
@@ -16422,9 +16854,9 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
             );
         }
         assert!(!model.healthy());
-        sleep_state.lock().unwrap().is_sleeping = true;
+        sleep_state.lock().unwrap().sleep.is_sleeping = true;
         assert!(model.healthy());
-        sleep_state.lock().unwrap().is_sleeping = false;
+        sleep_state.lock().unwrap().sleep.is_sleeping = false;
     }
 
     // Stopped and FailedDrain fail both checks even during sleep or transition.
@@ -16432,15 +16864,68 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         state.store(terminal_state as u32, Ordering::Release);
         assert!(check_async_transfers_health(&fixture.metrics).is_err());
         assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
-        let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+        let _guard = VmmTransitionGuard::new(Some(&sleep_transitioning));
         assert!(!model.healthy());
     }
 
     // A latched fatal error fails both checks even if state reports Idle while sleeping.
     state.store(ChannelState::Idle as u32, Ordering::Release);
     fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
-    sleep_state.lock().unwrap().is_sleeping = true;
+    sleep_state.lock().unwrap().sleep.is_sleeping = true;
     assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+    assert!(!model.healthy());
+}
+
+#[tokio::test]
+async fn balloon_transition_keeps_async_transfer_health_and_idle_sleep_polling() {
+    use crate::async_transfer::{
+        ChannelState, validate_channel_health, validate_channel_health_paused,
+    };
+    use crate::execution::AsyncTransferHealth;
+    use std::time::Duration;
+
+    let mut fixture = Fixture::new();
+    let paused = Arc::new(AtomicBool::new(false));
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let hook = {
+        let paused = paused.clone();
+        let polled = polled.clone();
+        AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+            let state = if paused.load(Ordering::Acquire) {
+                ChannelState::Idle
+            } else {
+                ChannelState::Running
+            };
+            polled.notify_one();
+            if allow_paused {
+                validate_channel_health_paused("experts", 0, state, None)
+            } else {
+                validate_channel_health("experts", 0, state, None)
+            }
+        }))
+    };
+    Arc::get_mut(&mut fixture.metrics).unwrap().async_transfer_health = vec![hook];
+    let (tx, _rx) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, tx, None, &[]);
+    let model = state.runtime.as_text().unwrap();
+    let idle = super::super::idle_sleep_loop(state.clone(), Duration::from_millis(100));
+    let guard = VmmTransitionGuard::new(Some(&model.balloon_transitioning));
+    paused.store(true, Ordering::Release);
+    let transition = async {
+        polled.notified().await;
+        assert!(model.healthy());
+        assert!(!model.sleep_or_transitioning());
+        polled.notified().await; // Consume the explicit health check above.
+        paused.store(false, Ordering::Release);
+        drop(guard);
+        polled.notified().await;
+    };
+    tokio::select! {
+        _ = idle => panic!("idle sleep exited during KV cache resizing"),
+        result = tokio::time::timeout(Duration::from_secs(2), transition) => result.unwrap(),
+    }
+    assert!(model.healthy());
+    paused.store(true, Ordering::Release);
     assert!(!model.healthy());
 }
 
@@ -16533,7 +17018,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     let (admin_tx, admin_rx) = mpsc::sync_channel(4);
     let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
         Arc::new(Mutex::new(None));
-    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let mock_sleep = Arc::new(MockSleep::new());
     let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
     let state_for_worker = sleep_state.clone();
@@ -16555,12 +17040,19 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                 }
                 AdminCommand::Sleep {
                     level,
-                    timeout: _,
+                    host_vmm_chunk_bytes,
                     reply,
+                    ..
                 } => {
-                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                    let result = match host_vmm_chunk_bytes {
+                        Some(chunk_bytes) => {
+                            controller_for_worker.sleep_with_host_vmm(level, chunk_bytes)
+                        }
+                        None => controller_for_worker.sleep(level),
+                    }
+                    .map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
                         SleepReport {
                             level: outcome.level,
                             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -16568,19 +17060,38 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                             host_backup_bytes: outcome.host_backup_bytes,
                             evicted_checkpoints: 2,
                             evicted_pages: 8,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
-                    let result = controller_for_worker.wake().map(|outcome| {
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "KV cache resizing unsupported in mock")));
+                }
+                AdminCommand::SyncCacheCapacity(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::Wake { mode, reply } => {
+                    let result = controller_for_worker.wake_with_mode(mode).map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
+                        let progressive = controller_for_worker.progressive_status();
                         WakeReport {
                             restored_bytes: outcome.restored_bytes,
+                            warm_preserved_checkpoints: 0,
+                            progressive: progressive.active.then_some(progressive),
                         }
                     });
                     let _ = reply.send(result);
+                }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
                 }
             }
         }
@@ -16604,7 +17115,10 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -16633,6 +17147,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16720,6 +17235,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     assert_eq!(body["is_sleeping"], false);
     assert!(body.get("sleeping").is_none());
     assert_eq!(body["host_backup_bytes"], 0);
+    assert_eq!(body["warm_sleep_prefixes"], 0);
     assert!(body["level"].is_null());
 
     let (code, body) = send("POST", "/v1/cache/reset", Some("secret-admin-key"), "").await;
@@ -16887,7 +17403,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let (sender, _receiver) = mpsc::sync_channel(4);
     let (admin_tx, admin_rx) = mpsc::sync_channel(4);
     let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> = Arc::new(Mutex::new(None));
-    let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let faulty = Arc::new(FaultySleep {
         status: Mutex::new(SleepStatus::default()),
         next_sleep_error: Mutex::new(Some(AdmissionError::Conflict(Failure::new(
@@ -16910,13 +17426,9 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                         let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     }
                 }
-                AdminCommand::Sleep {
-                    level,
-                    timeout: _,
-                    reply,
-                } => {
+                AdminCommand::Sleep { level, reply, .. } => {
                     let result = ctrl_worker.sleep(level).map(|outcome| {
-                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        state_worker.lock().unwrap().sleep = ctrl_worker.status();
                         SleepReport {
                             level: outcome.level,
                             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -16924,18 +17436,36 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                             host_backup_bytes: outcome.host_backup_bytes,
                             evicted_checkpoints: 0,
                             evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "KV cache resizing unsupported in mock")));
+                }
+                AdminCommand::SyncCacheCapacity(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::Wake { mode: _, reply } => {
                     let result = ctrl_worker.wake().map(|outcome| {
-                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        state_worker.lock().unwrap().sleep = ctrl_worker.status();
                         WakeReport {
                             restored_bytes: outcome.restored_bytes,
+                            warm_preserved_checkpoints: 0,
+                            progressive: None,
                         }
                     });
                     let _ = reply.send(result);
+                }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
                 }
             }
         }
@@ -16959,7 +17489,10 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -16988,6 +17521,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -17103,12 +17637,15 @@ fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
             graph.estimated_duration_ns = 1000;
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
-        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus {
-            is_sleeping: true,
-            level: Some(1),
-            reclaimed_bytes: 1 << 30,
-            kept_mapped_bytes: 0,
-            host_backup_bytes: 1 << 30,
+        let sleep_state = Arc::new(Mutex::new(SleepRuntimeState {
+            sleep: crate::execution::SleepStatus {
+                is_sleeping: true,
+                level: Some(1),
+                reclaimed_bytes: 1 << 30,
+                host_backup_bytes: 1 << 30,
+                ..Default::default()
+            },
+            ..Default::default()
         }));
         Worker::new(
             &fixture.config,
@@ -17160,12 +17697,17 @@ fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
     let (sender, receiver) = mpsc::channel();
     let (admin_tx, admin_rx) = mpsc::channel();
     let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
-    admin_tx.send(AdminCommand::Wake(reply_tx)).unwrap();
+    admin_tx
+        .send(AdminCommand::Wake {
+            mode: crate::execution::WakeMode::Blocking,
+            reply: reply_tx,
+        })
+        .unwrap();
     let mut worker = make_worker(receiver, admin_rx);
     let mut handled = false;
     let flow = worker
         .poll_sleep_channels(|_, command| {
-            assert!(matches!(command, AdminCommand::Wake(_)));
+            assert!(matches!(command, AdminCommand::Wake { .. }));
             handled = true;
             Ok(())
         })
@@ -17194,15 +17736,16 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
         http_alive: Arc::new(AtomicBool::new(true)),
     };
 
+    let sleep_state = &state.runtime.as_text().unwrap().sleep_state;
     // Enter sleeping state with sleep-owned admission pause.
     *state.accepting.lock().unwrap() = false;
     state.sleep_paused_admission.store(true, Ordering::Release);
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus {
         is_sleeping: true,
         level: Some(1),
         reclaimed_bytes: 4 << 30,
-        kept_mapped_bytes: 0,
         host_backup_bytes: 2 << 30,
+        ..Default::default()
     };
 
     // Cancelled model switch calls pause_admission() then resume_admission() while sleeping.
@@ -17222,7 +17765,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     );
 
     // Completing wake restores admission because resume_admission requested it.
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus::default();
     super::super::restore_sleep_paused_admission(&state);
     let awake_snap = server.snapshot();
     assert!(awake_snap.healthy);
@@ -17232,15 +17775,15 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
     *state.accepting.lock().unwrap() = false;
     state.sleep_paused_admission.store(true, Ordering::Release);
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus {
         is_sleeping: true,
         level: Some(1),
         reclaimed_bytes: 4 << 30,
-        kept_mapped_bytes: 0,
         host_backup_bytes: 2 << 30,
+        ..Default::default()
     };
     server.pause_admission();
-    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    sleep_state.lock().unwrap().sleep = crate::execution::SleepStatus::default();
     super::super::restore_sleep_paused_admission(&state);
     let paused_snap = server.snapshot();
     assert!(paused_snap.healthy);
@@ -17288,6 +17831,7 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
 }
+
 
 #[tokio::test]
 async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_default_level() {
@@ -17360,7 +17904,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
     let (admin_tx, admin_rx) = mpsc::sync_channel(4);
     let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
         Arc::new(Mutex::new(None));
-    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
     let mock_sleep = Arc::new(CoalescedSleepMock {
         integrated: true,
         wake_calls: AtomicUsize::new(0),
@@ -17380,14 +17924,10 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                         let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     }
                 }
-                AdminCommand::Sleep {
-                    level,
-                    timeout: _,
-                    reply,
-                } => {
+                AdminCommand::Sleep { level, reply, .. } => {
                     let result = controller_for_worker.sleep(level).map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
                         SleepReport {
                             level: outcome.level,
                             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -17395,19 +17935,37 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                             host_backup_bytes: outcome.host_backup_bytes,
                             evicted_checkpoints: 0,
                             evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "KV cache resizing unsupported in mock")));
+                }
+                AdminCommand::SyncCacheCapacity(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::Wake { reply, .. } => {
                     let result = controller_for_worker.wake().map(|outcome| {
                         let status = controller_for_worker.status();
-                        *state_for_worker.lock().unwrap() = status;
+                        state_for_worker.lock().unwrap().sleep = status;
                         WakeReport {
                             restored_bytes: outcome.restored_bytes,
+                            warm_preserved_checkpoints: 0,
+                            progressive: None,
                         }
                     });
                     let _ = reply.send(result);
+                }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
                 }
             }
         }
@@ -17434,7 +17992,10 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17490,6 +18051,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let idle_state = state.clone();
@@ -17579,6 +18141,58 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
 }
 
 #[test]
+fn balloon_quiesce_refuses_exports_and_preserves_publications_and_retries() {
+    use flare_selene::{ExportId, ExportRefusal, StoreOutcome, StoreReason};
+    use std::time::{Duration, Instant};
+
+    for timeout in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 8;
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let mut worker = fixture.worker(rx);
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+        let mut store = FakeStore::new(None);
+        store
+            .store_outcomes
+            .push_back(StoreOutcome::Retry(StoreReason::Slabs));
+        worker.attach_store(Some(Box::new(store)));
+        let retry = unpinned_checkpoint(&mut worker, 1, 64);
+        worker.service_store().unwrap();
+        let copyout = unpinned_checkpoint(&mut worker, 2, 64);
+        let _ = worker.scheduler.take_publications();
+        worker.deferred_copyouts.push(copyout);
+        let fresh = unpinned_checkpoint(&mut worker, 3, 64);
+        let key = worker.scheduler.cache().checkpoint(fresh).unwrap().prefix();
+        let store = fake_store(&mut worker);
+        store.stored.clear();
+        store.progress += 1;
+        store.outbound_in_flight = usize::from(timeout);
+        store.events.push_back(export_request(7, key, fresh.value(), 0));
+
+        let result =
+            worker.quiesce_executor_for_balloon(&mut exec, Instant::now(), Duration::ZERO, None);
+        if timeout {
+            assert!(matches!(result, Err(Error::Admission(AdmissionError::Conflict(_)))));
+        } else {
+            assert_eq!(result.unwrap(), 0);
+        }
+        let store = fake_store(&mut worker);
+        assert_eq!(store.refused, [(ExportId(7), ExportRefusal::Busy)]);
+        assert!(store.stored.is_empty());
+        store.outbound_in_flight = 0;
+        assert_eq!(worker.deferred_stores, [(retry, StoreReason::Slabs)]);
+        assert_eq!(worker.deferred_copyouts, [copyout]);
+        assert!(worker.scheduler.has_pending_publications());
+        worker.service_store().unwrap();
+        let stored = &fake_store(&mut worker).stored;
+        assert_eq!(stored.len(), 3);
+        for id in [retry, copyout, fresh] {
+            assert!(stored.iter().any(|publication| publication.id == id));
+        }
+    }
+}
+
+#[test]
 fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
     use flare_selene::StoreReason;
 
@@ -17600,7 +18214,7 @@ fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
         rx,
         arx,
         Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     let mut store = FakeStore::new(None);
@@ -17674,10 +18288,12 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         is_sleeping: true,
         level: Some(2),
         reclaimed_bytes: 1024,
-        kept_mapped_bytes: 0,
-        host_backup_bytes: 0,
+        ..Default::default()
     };
-    let sleep_state = Arc::new(Mutex::new(initial_status));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState {
+        sleep: initial_status,
+        ..Default::default()
+    }));
     let mock_sleep = Arc::new(WsSleepMock {
         wake_calls: AtomicUsize::new(0),
         state: Mutex::new(initial_status),
@@ -17697,7 +18313,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 }
                 AdminCommand::Sleep { level, reply, .. } => {
                     let result = controller_for_worker.sleep(level).map(|o| {
-                        *state_for_worker.lock().unwrap() = controller_for_worker.status();
+                        state_for_worker.lock().unwrap().sleep = controller_for_worker.status();
                         SleepReport {
                             level: o.level,
                             reclaimed_bytes: o.reclaimed_bytes,
@@ -17705,18 +18321,36 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                             host_backup_bytes: o.host_backup_bytes,
                             evicted_checkpoints: 0,
                             evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
                 }
-                AdminCommand::Wake(reply) => {
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "KV cache resizing unsupported in mock")));
+                }
+                AdminCommand::SyncCacheCapacity(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::Wake { reply, .. } => {
                     let result = controller_for_worker.wake().map(|o| {
-                        *state_for_worker.lock().unwrap() = controller_for_worker.status();
+                        state_for_worker.lock().unwrap().sleep = controller_for_worker.status();
                         WakeReport {
                             restored_bytes: o.restored_bytes,
+                            warm_preserved_checkpoints: 0,
+                            progressive: None,
                         }
                     });
                     let _ = reply.send(result);
+                }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "pool scope unavailable in stub admin worker",
+                    )));
                 }
             }
         }
@@ -17762,7 +18396,10 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17818,6 +18455,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -17938,8 +18576,11 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -18007,6 +18648,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     tokio::time::timeout(
@@ -18051,8 +18693,8 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
                 is_sleeping: true,
                 level: Some(level.as_u8()),
                 reclaimed_bytes: reclaimed,
-                kept_mapped_bytes: 0,
                 host_backup_bytes: backup,
+                ..Default::default()
             };
             Ok(crate::execution::SleepOutcome {
                 level: level.as_u8(),
@@ -18099,7 +18741,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
         rx,
         arx,
         Arc::new(Mutex::new(Some(mock.clone()))),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.attach_health(&health);
@@ -18154,6 +18796,8 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: Some(true),
                 reply: reply_tx,
             },
         )
@@ -18169,6 +18813,8 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level2,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: Some(true),
                 reply: reply_tx,
             },
         )
@@ -18181,7 +18827,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
     // Recoverable wake OOM leaves worker healthy and sleeping, and retry succeeds.
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(&mut executor, AdminCommand::Wake { mode: crate::execution::WakeMode::Blocking, reply: reply_tx })
         .unwrap();
     let oom_err = reply_rx.recv().unwrap().unwrap_err();
     assert!(matches!(oom_err, Error::Admission(AdmissionError::Capacity(_))));
@@ -18190,7 +18836,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(&mut executor, AdminCommand::Wake { mode: crate::execution::WakeMode::Blocking, reply: reply_tx })
         .unwrap();
     let woken = reply_rx.recv().unwrap().unwrap();
     assert_eq!(woken.restored_bytes, expected_reclaimed);
@@ -18361,7 +19007,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
         rx,
         arx,
         Arc::new(Mutex::new(Some(mock.clone()))),
-        Arc::new(Mutex::new(SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
     worker.attach_health(&health);
@@ -18381,6 +19027,8 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
                 reply: reply_tx,
             },
         )
@@ -18392,7 +19040,13 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     log.lock().unwrap().clear();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap();
     let oom = reply_rx.recv().unwrap().unwrap_err();
     assert!(matches!(oom, Error::Admission(AdmissionError::Capacity(_))));
@@ -18404,7 +19058,13 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     log.lock().unwrap().clear();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap();
     let woken = reply_rx.recv().unwrap().unwrap();
     assert_eq!(woken.restored_bytes, 5 << 30);
@@ -18423,6 +19083,8 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
                 reply: reply_tx,
             },
         )
@@ -18431,7 +19093,13 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     executor.fail_replay_tuning = true;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let fatal = worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap_err();
     assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
     let reply_err = reply_rx.recv().unwrap().unwrap_err();
@@ -18441,7 +19109,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
 
     // 5. Partial sleep failure on rank 0 after peers slept fails closed without calling wake_peers.
     health.store(true, Ordering::Release);
-    worker.set_sleep_status(SleepStatus::default());
+    worker.set_sleep_and_progressive_status(SleepStatus::default(), Default::default());
     *mock.state.lock().unwrap() = SleepStatus::default();
     mock.fail_next_sleep_oom.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -18452,6 +19120,8 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
                 reply: reply_tx,
             },
         )
@@ -18463,7 +19133,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
 
     // 6. Mismatched wake-tuning deferral rejects sleep (Admission::Invalid) and fails closed on wake.
     health.store(true, Ordering::Release);
-    worker.set_sleep_status(SleepStatus::default());
+    worker.set_sleep_and_progressive_status(SleepStatus::default(), Default::default());
     *mock.state.lock().unwrap() = SleepStatus::default();
     mock.defers_wake_tuning.store(false, Ordering::Release);
     log.lock().unwrap().clear();
@@ -18474,6 +19144,8 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
             AdminCommand::Sleep {
                 level: SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
                 reply: reply_tx,
             },
         )
@@ -18486,19 +19158,607 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     assert!(log.lock().unwrap().is_empty());
     assert!(health.load(Ordering::Acquire));
 
-    worker.set_sleep_status(SleepStatus {
-        is_sleeping: true,
-        level: Some(1),
-        ..Default::default()
-    });
+    worker.set_sleep_and_progressive_status(
+        SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            ..Default::default()
+        },
+        Default::default(),
+    );
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let mismatch_wake = worker
-        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: reply_tx,
+            },
+        )
         .unwrap_err();
     assert!(matches!(mismatch_wake, Error::Execution(_)), "{mismatch_wake:?}");
     let _ = reply_rx.recv().unwrap().unwrap_err();
     assert!(log.lock().unwrap().is_empty());
     assert!(!health.load(Ordering::Acquire));
+}
+
+#[test]
+fn handle_wake_invalidates_grammar_delivery_and_input_mask_caches() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct ToggleOomSleep {
+        status: Mutex<SleepStatus>,
+        fail_next_wake: AtomicBool,
+    }
+    impl SleepController for ToggleOomSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+                warm_sleep_prefixes: 0,
+            };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            if self.fail_next_wake.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(AdmissionError::Capacity, "synthetic OOM"));
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 1 << 30,
+            })
+        }
+    }
+
+    struct IdleWakeExecutor(ExecutionManifest);
+    impl RuntimeExecutor for IdleWakeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let words = fixture.config.contract.vocabulary.div_ceil(32);
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: words,
+        commit_token_capacity: 4,
+        readiness_interval: None,
+    };
+    let gd_controller =
+        crate::grammar_delivery::Controller::new_for_test(gd_desc, 4, 4).unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: gd_controller.clone(),
+        rank: 0,
+        event: 0,
+    });
+    worker.grammar_delivery = Some(gd_controller.clone());
+
+    let mock_sleep = Arc::new(ToggleOomSleep {
+        status: Mutex::new(SleepStatus::default()),
+        fail_next_wake: AtomicBool::new(true),
+    });
+    *worker.sleep_controller.lock().unwrap() = Some(mock_sleep.clone());
+
+    // Run one request through Init -> Prefill -> Snapshot -> two Decode steps so
+    // Inputs::unconstrained_masks populates and hits cache before sleep.
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3], 3);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step1 = planned(&mut worker, GraphKind::Decode, 4);
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "sampling_grammar_mask"),
+        "first unconstrained decode must upload sampling_grammar_mask"
+    );
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step1, 4, Some(4)))
+        .unwrap();
+    let step2 = planned(&mut worker, GraphKind::Decode, 5);
+    assert!(
+        !worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "sampling_grammar_mask"),
+        "second unconstrained decode must hit Inputs unconstrained_masks cache"
+    );
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step2, 5, Some(5)))
+        .unwrap();
+    worker.retire(&[step2.lanes[0].request]).unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "Inputs unconstrained_masks cache must be populated before sleep"
+    );
+
+    let mut executor = IdleWakeExecutor(manifest);
+
+    // Sleep -> failed OOM wake rollback must leave caches untouched.
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    rx_rep.recv().unwrap().unwrap();
+    assert_eq!(gd_controller.device_reset_epoch(), 0);
+
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(gd_controller.device_reset_epoch(), 0);
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "failed OOM wake rollback must leave Inputs unconstrained_masks cache intact"
+    );
+
+    // Successful wake invalidates both grammar_delivery and Inputs unconstrained mask caches
+    // immediately (before any subsequent graph runs).
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    rx_rep.recv().unwrap().unwrap();
+    assert_eq!(gd_controller.device_reset_epoch(), 1);
+    assert_eq!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count(),
+        0,
+        "successful wake must clear Inputs unconstrained_masks immediately"
+    );
+}
+
+#[test]
+fn handle_sleep_rollback_invalidates_device_caches_after_waking_peers() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct RejectingSleep;
+    impl SleepController for RejectingSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            Err(Error::admission(
+                AdmissionError::Capacity,
+                "synthetic rank-0 sleep OOM",
+            ))
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+    }
+
+    struct MultiHostRollbackExecutor {
+        manifest: ExecutionManifest,
+        peer_sleeps: Arc<AtomicUsize>,
+        peer_wakes: Arc<AtomicUsize>,
+    }
+    impl RuntimeExecutor for MultiHostRollbackExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            self.peer_sleeps.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            }))
+        }
+        fn wake_peers(
+            &mut self,
+            _current_level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<WakeOutcome>> {
+            self.peer_wakes.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(WakeOutcome {
+                restored_bytes: 1 << 30,
+            }))
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let words = fixture.config.contract.vocabulary.div_ceil(32);
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: words,
+        commit_token_capacity: 4,
+        readiness_interval: None,
+    };
+    let gd_controller =
+        crate::grammar_delivery::Controller::new_for_test(gd_desc, 4, 4).unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: gd_controller.clone(),
+        rank: 0,
+        event: 0,
+    });
+    worker.grammar_delivery = Some(gd_controller.clone());
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(RejectingSleep));
+
+    // Populate Inputs::unconstrained_masks before multi-host sleep attempt.
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3], 3);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step1 = planned(&mut worker, GraphKind::Decode, 4);
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step1, 4, Some(4)))
+        .unwrap();
+    worker.retire(&[step1.lanes[0].request]).unwrap();
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "Inputs unconstrained_masks cache must be populated before sleep attempt"
+    );
+
+    let peer_sleeps = Arc::new(AtomicUsize::new(0));
+    let peer_wakes = Arc::new(AtomicUsize::new(0));
+    let mut executor = MultiHostRollbackExecutor {
+        manifest,
+        peer_sleeps: peer_sleeps.clone(),
+        peer_wakes: peer_wakes.clone(),
+    };
+
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(peer_sleeps.load(Ordering::Acquire), 1);
+    assert_eq!(peer_wakes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        gd_controller.device_reset_epoch(),
+        1,
+        "multi-host sleep rollback waking peers must advance grammar_delivery device_reset_epoch"
+    );
+    assert_eq!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count(),
+        0,
+        "multi-host sleep rollback waking peers must clear Inputs unconstrained_masks immediately"
+    );
+}
+
+#[test]
+fn handle_sleep_peer_rejection_rollback_invalidates_device_caches() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::time::Duration;
+
+    struct IdleSleep;
+    impl SleepController for IdleSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            unreachable!("rank-0 local sleep must not run when sleep_peers rolls back")
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+    }
+
+    struct PeerRejectingExecutor(ExecutionManifest);
+    impl RuntimeExecutor for PeerRejectingExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            _level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            // Simulates ParallelCoordinator::sleep_peers_inner waking an already-sleeping peer
+            // after a sibling peer rejected sleep with a recoverable OOM/admission error.
+            Err(Error::admission(
+                AdmissionError::Capacity,
+                "synthetic peer sleep OOM after sibling peer rollback",
+            ))
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let words = fixture.config.contract.vocabulary.div_ceil(32);
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: words,
+        commit_token_capacity: 4,
+        readiness_interval: None,
+    };
+    let gd_controller =
+        crate::grammar_delivery::Controller::new_for_test(gd_desc, 4, 4).unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: gd_controller.clone(),
+        rank: 0,
+        event: 0,
+    });
+    worker.grammar_delivery = Some(gd_controller.clone());
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(IdleSleep));
+
+    // Populate Inputs::unconstrained_masks before multi-host sleep attempt.
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3], 3);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step1 = planned(&mut worker, GraphKind::Decode, 4);
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step1, 4, Some(4)))
+        .unwrap();
+    worker.retire(&[step1.lanes[0].request]).unwrap();
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "Inputs unconstrained_masks cache must be populated before sleep_peers rollback"
+    );
+
+    let mut executor = PeerRejectingExecutor(manifest);
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level1,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(
+        gd_controller.device_reset_epoch(),
+        1,
+        "recoverable sleep_peers rollback must advance grammar_delivery device_reset_epoch"
+    );
+    assert_eq!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count(),
+        0,
+        "recoverable sleep_peers rollback must clear Inputs unconstrained_masks immediately"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -18550,8 +19810,11 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -18620,6 +19883,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -19108,7 +20372,7 @@ impl ControlledWakeHarness {
         let (release_tx, release_rx) = mpsc::sync_channel(8);
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
             Arc::new(Mutex::new(None));
-        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
         let mock = Arc::new(ControlledWakeMock {
             wake_calls: AtomicUsize::new(0),
             sleep_calls: AtomicUsize::new(0),
@@ -19132,14 +20396,10 @@ impl ControlledWakeHarness {
                             let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                         }
                     }
-                    AdminCommand::Sleep {
-                        level,
-                        timeout: _,
-                        reply,
-                    } => {
+                    AdminCommand::Sleep { level, reply, .. } => {
                         let result = controller_for_worker.sleep(level).map(|outcome| {
                             let status = controller_for_worker.status();
-                            *state_for_worker.lock().unwrap() = status;
+                            state_for_worker.lock().unwrap().sleep = status;
                             SleepReport {
                                 level: outcome.level,
                                 reclaimed_bytes: outcome.reclaimed_bytes,
@@ -19147,19 +20407,37 @@ impl ControlledWakeHarness {
                                 host_backup_bytes: outcome.host_backup_bytes,
                                 evicted_checkpoints: 0,
                                 evicted_pages: 0,
+                                warm_preserved_checkpoints: 0,
                             }
                         });
                         let _ = reply.send(result);
                     }
-                    AdminCommand::Wake(reply) => {
+                    AdminCommand::Balloon { reply, .. } => {
+                        let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "KV cache resizing unsupported in mock")));
+                    }
+                    AdminCommand::SyncCacheCapacity(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    AdminCommand::Wake { mode: _, reply } => {
                         let result = controller_for_worker.wake().map(|outcome| {
                             let status = controller_for_worker.status();
-                            *state_for_worker.lock().unwrap() = status;
+                            state_for_worker.lock().unwrap().sleep = status;
                             WakeReport {
                                 restored_bytes: outcome.restored_bytes,
+                                warm_preserved_checkpoints: 0,
+                                progressive: None,
                             }
                         });
                         let _ = reply.send(result);
+                    }
+                    AdminCommand::HasReadyPrefix { reply, .. } => {
+                        let _ = reply.send(Ok(false));
+                    }
+                    AdminCommand::PoolScopeInfo(reply) => {
+                        let _ = reply.send(Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "pool scope unavailable in stub admin worker",
+                        )));
                     }
                 }
             }
@@ -19186,7 +20464,10 @@ impl ControlledWakeHarness {
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller,
             sleep_state,
+            balloon_cancel: Arc::new(AtomicBool::new(false)),
+            balloon_transitioning: Arc::new(AtomicBool::new(false)),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            promotion_epoch: Arc::new(AtomicU64::new(0)),
             config: Arc::new(fixture.config),
             diffusion_catalog: None,
             event_capacity: 64,
@@ -19242,6 +20523,7 @@ impl ControlledWakeHarness {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -20685,7 +21967,7 @@ fn intra_batch_fanout_reuses_prompt_checkpoint_across_anchor_budget_and_failure_
             receiver,
             admin_rx,
             Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            Arc::new(Mutex::new(SleepRuntimeState::default())),
             4,
         );
         worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -21636,6 +22918,7 @@ fn worker_poll_kv_migration_transport_err_cleans_up_in_flight_state_and_pins() {
     worker.kv_migration = Some(InFlightKvMigration::Demotion {
         batch,
         priority: OffloadPriority::Urgent,
+        balloon_resize_id: None,
     });
     let (mut blocked_inc, _g2) = fixture.incoming(vec![22; 64], 1);
     blocked_inc.blocked = Some(AdmissionBlock::KvMigration);
@@ -22361,6 +23644,9 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
     };
 
     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
@@ -22510,8 +23796,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
                 is_sleeping: true,
                 level: Some(level.as_u8()),
                 reclaimed_bytes: 1024,
-                kept_mapped_bytes: 0,
-                host_backup_bytes: 0,
+                ..Default::default()
             };
             Ok(crate::execution::SleepOutcome {
                 level: level.as_u8(),
@@ -22600,7 +23885,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
         rx,
         arx,
         Arc::new(Mutex::new(Some(sleep_ctrl))),
-        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
 
@@ -22732,6 +24017,8 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
                 reply: reply_tx,
             },
         )
@@ -23157,4 +24444,4627 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
     assert!(exec.started.is_empty());
     assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
     assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
+}
+
+#[test]
+fn prefill_handoff_awaits_stored_tracks_ancestors_and_evicts_ephemeral() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let scope_id = [0xA5u8; 32];
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pool_ready = true;
+    store.scope_id = Some(scope_id);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // 1. Turn 1 non-ephemeral handoff put: must wait for StoreEvent::Stored, unpin,
+    //    and mark offered so Turn 2 lists Turn 1 in Publication::ancestors.
+    let turn1_tokens: Vec<u32> = (1..=64).collect();
+    let (mut inc1, _gen1) = fixture.incoming_for(
+        turn1_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..turn1_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; turn1_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc1.prompt.prefill_only = true;
+    inc1.prompt.preserve_message_anchor = true;
+    inc1.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    inc1.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: false,
+    });
+    let (reply1_tx, mut reply1_rx) = oneshot::channel();
+    *inc1.handoff_reply.lock().unwrap() = Some(reply1_tx);
+
+    sender.send(WorkerMessage::Text(vec![inc1])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, None);
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    worker.publish().unwrap();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).handoff_puts.len(), 1);
+    let (pub1, opts1) = fake_store(&mut worker).handoff_puts[0].clone();
+    assert_eq!(opts1, flare_selene::HandoffPutOptions { lease_ms: 15_000, ephemeral: false });
+    assert_eq!(pins(&worker, pub1.id), 1);
+    assert!(reply1_rx.try_recv().is_err(), "reply must wait for StoreEvent::HandoffStored");
+
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::HandoffStored {
+            checkpoint: pub1.id,
+            key: pub1.key,
+            result: Ok(4096),
+        });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, pub1.id), 0);
+    let stored1 = reply1_rx.try_recv().unwrap().unwrap();
+    assert_eq!(stored1.key, pub1.key);
+    assert_eq!(stored1.scope_id, scope_id);
+    assert_eq!(stored1.stored_bytes, 4096);
+
+    // 2. Turn 2 extends Turn 1: its handoff put must list Turn 1 in `ancestors`
+    //    so Selene transfers only the incremental Turn 2 delta.
+    let turn2_tokens: Vec<u32> = (1..=128).collect();
+    let (mut inc2, _gen2) = fixture.incoming_for(
+        turn2_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..turn2_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; turn2_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc2.prompt.prefill_only = true;
+    inc2.prompt.preserve_message_anchor = true;
+    inc2.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    inc2.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: false,
+    });
+    let (reply2_tx, mut reply2_rx) = oneshot::channel();
+    *inc2.handoff_reply.lock().unwrap() = Some(reply2_tx);
+    sender.send(WorkerMessage::Text(vec![inc2])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Restore, 4, None);
+    advance(&mut worker, GraphKind::Prefill, 5, None);
+    advance(&mut worker, GraphKind::Snapshot, 6, None);
+    worker.publish().unwrap();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).handoff_puts.len(), 2);
+    let (pub2, _) = fake_store(&mut worker).handoff_puts[1].clone();
+    assert_eq!(pub2.ancestors, vec![pub1.key]);
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::HandoffStored {
+            checkpoint: pub2.id,
+            key: pub2.key,
+            result: Ok(4096),
+        });
+    assert!(worker.service_store().unwrap());
+    assert!(reply2_rx.try_recv().unwrap().is_ok());
+
+    // 3. Ephemeral no-store handoff put: must evict its GPU checkpoint immediately
+    //    after StoreEvent::Stored unpins it.
+    let eph_tokens: Vec<u32> = (200..264).collect();
+    let (mut inc3, _gen3) = fixture.incoming_for(
+        eph_tokens.clone(),
+        0,
+        PromptData {
+            positions: (0..eph_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; eph_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc3.prompt.prefill_only = true;
+    inc3.prompt.preserve_message_anchor = true;
+    inc3.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    inc3.prompt.prederived_cache_salt = Some(format!("{EPHEMERAL_HANDOFF_SALT_PREFIX}0123456789abcdef0123456789abcdef"));
+    inc3.derived_cache_salt = inc3.prompt.derive_cache_salt();
+    inc3.prompt.handoff_put = Some(HandoffPut {
+        lease_ms: 15_000,
+        ephemeral: true,
+    });
+    let (reply3_tx, mut reply3_rx) = oneshot::channel();
+    *inc3.handoff_reply.lock().unwrap() = Some(reply3_tx);
+    let checkpoints_before = worker.scheduler.stats().cached_checkpoints;
+    sender.send(WorkerMessage::Text(vec![inc3])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 7, None);
+    advance(&mut worker, GraphKind::Prefill, 8, None);
+    advance(&mut worker, GraphKind::Snapshot, 9, None);
+    worker.publish().unwrap();
+    assert!(worker.service_store().unwrap());
+    let (pub3, opts3) = fake_store(&mut worker).handoff_puts[2].clone();
+    assert!(opts3.ephemeral);
+    assert_eq!(worker.scheduler.stats().cached_checkpoints, checkpoints_before + 1);
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::HandoffStored {
+            checkpoint: pub3.id,
+            key: pub3.key,
+            result: Ok(4096),
+        });
+    assert!(worker.service_store().unwrap());
+    assert!(reply3_rx.try_recv().unwrap().is_ok());
+    assert_eq!(
+        worker.scheduler.stats().cached_checkpoints,
+        checkpoints_before,
+        "ephemeral handoff checkpoint must be evicted immediately after StoreEvent::HandoffStored"
+    );
+}
+
+struct MockBalloonController {
+    max_device_pages: u32,
+    page_bytes: u64,
+    granule_pages: u32,
+    min_balloonable_page: u32,
+    active_device_pages: Mutex<u32>,
+    sleep_status: Mutex<crate::execution::SleepStatus>,
+    calls: Mutex<Vec<(&'static str, u32)>>,
+    /// A failed VMM transition poisons the controller and invalidates its geometry.
+    fail_next_transition: AtomicBool,
+    fail_next_error: Mutex<Option<Error>>,
+    poisoned: AtomicBool,
+}
+
+impl MockBalloonController {
+    fn new(
+        max_device_pages: u32,
+        page_bytes: u64,
+        granule_pages: u32,
+        min_balloonable_page: u32,
+    ) -> Self {
+        Self {
+            max_device_pages,
+            page_bytes,
+            granule_pages: granule_pages.max(1),
+            min_balloonable_page,
+            active_device_pages: Mutex::new(max_device_pages),
+            sleep_status: Mutex::new(crate::execution::SleepStatus::default()),
+            calls: Mutex::new(Vec::new()),
+            fail_next_transition: AtomicBool::new(false),
+            fail_next_error: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
+        }
+    }
+
+    fn begin_transition(&self) -> Result<()> {
+        if let Some(err) = self.fail_next_error.lock().unwrap().take() {
+            if matches!(err, Error::Execution(_)) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
+        if self.fail_next_transition.swap(false, Ordering::AcqRel) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(Error::execution(ExecutionError::Worker, "VMM transition failed"));
+        }
+        Ok(())
+    }
+}
+
+impl crate::execution::SleepController for MockBalloonController {
+    fn status(&self) -> crate::execution::SleepStatus {
+        *self.sleep_status.lock().unwrap()
+    }
+
+    fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+        Ok(())
+    }
+
+    fn sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+    ) -> Result<crate::execution::SleepOutcome> {
+        self.begin_transition()?;
+        let active = *self.active_device_pages.lock().unwrap();
+        let reclaimed_bytes = active as u64 * self.page_bytes;
+        *self.sleep_status.lock().unwrap() = crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(level.as_u8()),
+            reclaimed_bytes,
+            ..Default::default()
+        };
+        self.calls.lock().unwrap().push(("sleep", level.as_u8() as u32));
+        Ok(crate::execution::SleepOutcome {
+            level: level.as_u8(),
+            reclaimed_bytes,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+        })
+    }
+
+    fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+        self.begin_transition()?;
+        *self.sleep_status.lock().unwrap() = crate::execution::SleepStatus::default();
+        self.calls.lock().unwrap().push(("wake", 0));
+        let active = *self.active_device_pages.lock().unwrap();
+        Ok(crate::execution::WakeOutcome {
+            restored_bytes: active as u64 * self.page_bytes,
+        })
+    }
+
+    fn cache_capacity_geometry(&self) -> Option<crate::execution::CacheCapacityVmmGeometry> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        let active = *self.active_device_pages.lock().unwrap();
+        Some(crate::execution::CacheCapacityVmmGeometry {
+            max_device_pages: self.max_device_pages,
+            resizable_device_end: self.max_device_pages,
+            active_device_pages: active,
+            page_bytes: self.page_bytes,
+            granule_pages: self.granule_pages,
+            min_device_pages: self.min_balloonable_page,
+            max_device_bytes: self.max_device_pages as u64 * self.page_bytes,
+            active_device_bytes: active as u64 * self.page_bytes,
+        })
+    }
+
+    fn align_cache_capacity_pages(&self, target_device_pages: u32) -> Result<u32> {
+        if target_device_pages > self.max_device_pages {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "target exceeds max_device_pages",
+            ));
+        }
+        let clamped = target_device_pages.max(self.min_balloonable_page);
+        let g = self.granule_pages;
+        let aligned = clamped.div_ceil(g).saturating_mul(g).min(self.max_device_pages);
+        Ok(aligned)
+    }
+
+    fn resize_device_kv(
+        &self,
+        target_device_pages: u32,
+    ) -> Result<crate::execution::CacheResizeVmmOutcome> {
+        self.begin_transition()?;
+        let mut active = self.active_device_pages.lock().unwrap();
+        let prev = *active;
+        *active = target_device_pages;
+        self.calls.lock().unwrap().push(("balloon", target_device_pages));
+        let reclaimed_bytes = prev.saturating_sub(target_device_pages) as u64 * self.page_bytes;
+        let restored_bytes = target_device_pages.saturating_sub(prev) as u64 * self.page_bytes;
+        Ok(crate::execution::CacheResizeVmmOutcome {
+            active_device_pages: target_device_pages,
+            active_device_bytes: target_device_pages as u64 * self.page_bytes,
+            reclaimed_bytes,
+            restored_bytes,
+        })
+    }
+}
+
+struct SyncBalloonExecutor {
+    manifest: ExecutionManifest,
+    migrated_pairs: Vec<(crate::cache::PageId, crate::cache::PageId)>,
+    multi_host: bool,
+    fence: u64,
+}
+
+impl SyncBalloonExecutor {
+    fn new(config: &ModelConfig) -> Self {
+        Self {
+            manifest: crate::model::testing::manifest(config),
+            migrated_pairs: Vec::new(),
+            multi_host: false,
+            fence: 0,
+        }
+    }
+}
+
+impl RuntimeExecutor for SyncBalloonExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+    fn next_fence(&self) -> Result<crate::cache::Fence> {
+        Ok(crate::cache::Fence(self.fence + 1))
+    }
+    fn can_submit_step(
+        &self,
+        _graph: usize,
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> bool {
+        true
+    }
+    fn submit_step(
+        &mut self,
+        _graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>> {
+        self.fence += 1;
+        Ok(Some(crate::cache::Fence(self.fence)))
+    }
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+        Ok(None)
+    }
+    fn park(&self) -> bool {
+        false
+    }
+    fn outstanding(&self) -> usize {
+        0
+    }
+    fn has_copy_gate(&self) -> bool {
+        true
+    }
+    fn is_multi_host(&self) -> bool {
+        self.multi_host
+    }
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+    fn supports_kv_page_migration(&self) -> bool {
+        true
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        self.migrated_pairs.extend_from_slice(pairs);
+        Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+    }
+    fn close(&mut self) -> Shutdown {
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }
+}
+
+#[test]
+fn provisional_balloon_capacity_waiter_retries_on_commit_and_rollback() {
+    for commit in [true, false] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 4;
+        fixture.config.contract.cache.page_tokens = 64;
+        let (_tx, rx) = mpsc::channel();
+        let mut worker = fixture.worker(rx);
+        worker.scheduler.set_device_pages(4);
+        let (start, end) = worker.scheduler.balloon_hole();
+        worker.scheduler.begin_balloon_shrink(1).unwrap();
+        let (incoming, mut generation) = fixture.incoming(vec![0; 70], 4);
+        worker.pending.push_back(incoming);
+        let _ = worker.admit().unwrap();
+        let provisional = AdmissionResources::snapshot(&worker.scheduler);
+        assert_eq!(provisional.device_page_capacity, 1);
+        assert_eq!(
+            worker.pending[0].blocked,
+            Some(AdmissionBlock::Capacity(provisional))
+        );
+        assert!(matches!(
+            generation.admission.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        if commit {
+            worker.commit_balloon_shrink().unwrap();
+            assert_eq!(AdmissionResources::snapshot(&worker.scheduler), provisional);
+        } else {
+            worker.rollback_balloon_shrink_range(start, end);
+            assert_eq!(worker.scheduler.device_page_capacity(), 4);
+        }
+        assert_eq!(worker.pending[0].blocked, None);
+        let _ = worker.admit().unwrap();
+        assert!(worker.pending.is_empty());
+        let admission = generation.admission.try_recv().unwrap();
+        if commit {
+            assert!(matches!(admission, Err(Error::Admission(AdmissionError::Context(_)))));
+            assert_eq!(worker.scheduler.active_request_count(), 0);
+        } else {
+            admission.unwrap();
+            assert_eq!(worker.scheduler.active_request_count(), 1);
+        }
+    }
+}
+
+#[test]
+fn worker_live_balloon_shrink_grow_rollback_and_guards() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+    let mut next_fence = 1u64;
+
+    // Admit active `low_h` (occupying 2 pages in [0..4)) + temporary `spacer_h` (2 pages) so
+    // `hi_h` lands on upper device pages [4..8), then cancel `spacer_h` and publish `hi_h`'s
+    // checkpoint so `handle_balloon(4)` actively migrates upper checkpoint pages while `low_h`
+    // remains live.
+    let (low_inc, _low_gen) = fixture.incoming(vec![10; 64], 16);
+    worker.pending.push_back(low_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    let low_h = worker.active.iter().flatten().next().unwrap().request;
+    let spacer_h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![15; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let hi_h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![20; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    worker.scheduler.cancel(spacer_h).unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(next_fence);
+        next_fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        let has_hi = plan.lanes.iter().any(|l| l.request == hi_h);
+        let recs = match plan.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                completion(&worker, &plan, f.0, None).records
+            }
+            GraphKind::Prefill | GraphKind::Decode => {
+                completion(&worker, &plan, f.0, Some(9)).records
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        };
+        for out in worker
+            .scheduler
+            .complete(f, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, f).unwrap();
+        }
+        if has_hi && worker.scheduler.request(hi_h).unwrap().phase == RequestPhase::Finishing {
+            let _ = worker.scheduler.finish(hi_h).unwrap();
+            break;
+        }
+    }
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    exec.fence = next_fence;
+
+    let shrunk = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(shrunk.previous_device_pages, 8);
+    assert_eq!(shrunk.active_device_pages, 4);
+    assert_eq!(shrunk.reclaimed_bytes, 4 * (2 << 20));
+    assert_eq!(worker.scheduler.device_page_capacity(), 4);
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 4);
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    // Admit a second active request through the real worker admission path occupying pages [2..4)
+    // so target=2 cannot drain within 5ms and must roll back cleanly to ceiling=4 with zero
+    // dropped active requests (SyncBalloonExecutor.poll returns None so the frame stays in-flight).
+    let (active2_inc, _active2_gen) = fixture.incoming(vec![30; 64], 16);
+    worker.pending.push_back(active2_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(2),
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Conflict(_))),
+        "{err:?}"
+    );
+    assert_eq!(worker.scheduler.device_page_capacity(), 4);
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+
+    let grown = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::DeltaBytes(4 * (2 << 20) as i64),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grown.previous_device_pages, 4);
+    assert_eq!(grown.active_device_pages, 8);
+    assert_eq!(grown.restored_bytes, 4 * (2 << 20));
+    assert_eq!(worker.scheduler.device_page_capacity(), 8);
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 0);
+
+    worker.sleep_state().sleep = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        ..Default::default()
+    };
+    let sleep_err = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(sleep_err, Error::Admission(AdmissionError::Conflict(_))),
+        "{sleep_err:?}"
+    );
+    let _ = worker.scheduler.cancel(low_h);
+}
+
+struct MultiHostBalloonExecutor {
+    manifest: ExecutionManifest,
+    peers: Vec<Option<Arc<MockBalloonController>>>,
+    peer_resizable_end_override: Option<u32>,
+    fail_rollback: bool,
+    poisoned: Option<Error>,
+    outstanding_frames: usize,
+    pending_completion: Option<crate::execution::FrameCompletion>,
+    fence: u64,
+}
+
+impl MultiHostBalloonExecutor {
+    fn new(config: &ModelConfig, peers: Vec<Option<Arc<MockBalloonController>>>) -> Self {
+        Self {
+            manifest: crate::model::testing::manifest(config),
+            peers,
+            peer_resizable_end_override: None,
+            fail_rollback: false,
+            poisoned: None,
+            outstanding_frames: 0,
+            pending_completion: None,
+            fence: 0,
+        }
+    }
+}
+
+impl RuntimeExecutor for MultiHostBalloonExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+    fn next_fence(&self) -> Result<crate::cache::Fence> {
+        Ok(crate::cache::Fence(self.fence + 1))
+    }
+    fn can_submit_step(
+        &self,
+        _graph: usize,
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> bool {
+        true
+    }
+    fn submit_step(
+        &mut self,
+        _graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>> {
+        self.fence += 1;
+        Ok(Some(crate::cache::Fence(self.fence)))
+    }
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+        if let Some(done) = self.pending_completion.take() {
+            self.outstanding_frames = self.outstanding_frames.saturating_sub(1);
+            return Ok(Some(done));
+        }
+        Ok(None)
+    }
+    fn park(&self) -> bool {
+        false
+    }
+    fn outstanding(&self) -> usize {
+        self.outstanding_frames
+    }
+    fn has_copy_gate(&self) -> bool {
+        true
+    }
+    fn is_multi_host(&self) -> bool {
+        true
+    }
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+    fn supports_kv_page_migration(&self) -> bool {
+        true
+    }
+    fn start_kv_migration(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+    }
+    fn query_peers_cache_capacity(
+        &mut self,
+    ) -> Result<Option<Vec<Option<crate::execution::CacheCapacityVmmGeometry>>>> {
+        use crate::execution::SleepController;
+        if let Some(err) = &self.poisoned {
+            return Err(err.clone());
+        }
+        assert_eq!(
+            self.outstanding_frames, 0,
+            "query_peers_cache_capacity must only run after in-flight steps quiesce"
+        );
+        let geoms = self
+            .peers
+            .iter()
+            .map(|peer| {
+                peer.as_ref().and_then(|c| {
+                    let mut g = c.cache_capacity_geometry()?;
+                    if let Some(end) = self.peer_resizable_end_override {
+                        g.resizable_device_end = end;
+                    }
+                    Some(g)
+                })
+            })
+            .collect();
+        Ok(Some(geoms))
+    }
+    fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<Option<(u32, u64)>> {
+        use crate::execution::SleepController;
+        if let Some(err) = &self.poisoned {
+            return Err(err.clone());
+        }
+        let mut max_aligned = target_pages;
+        let mut bytes = 0u64;
+        for peer in &self.peers {
+            let Some(controller) = peer else {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "peer has no sleep controller",
+                ));
+            };
+            let aligned = controller.align_cache_capacity_pages(target_pages)?;
+            let mapped = controller.cache_capacity_bytes_at_pages(aligned)?;
+            max_aligned = max_aligned.max(aligned);
+            bytes = bytes.saturating_add(mapped);
+        }
+        Ok(Some((max_aligned, bytes)))
+    }
+    fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::CacheResizeVmmOutcome>> {
+        use crate::execution::SleepController;
+        if let Some(err) = &self.poisoned {
+            return Err(err.clone());
+        }
+        let mut active_bytes = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        let mut restored_bytes = 0u64;
+        let mut resized = Vec::new();
+        for peer in &self.peers {
+            let Some(controller) = peer else {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "peer has no sleep controller",
+                ));
+            };
+            match controller.resize_device_kv(target_pages) {
+                Ok(out) => {
+                    resized.push(controller.clone());
+                    active_bytes = active_bytes.saturating_add(out.active_device_bytes);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(out.reclaimed_bytes);
+                    restored_bytes = restored_bytes.saturating_add(out.restored_bytes);
+                }
+                Err(err) => {
+                    for done in resized {
+                        let _ = done.resize_device_kv(previous_pages);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Some(crate::execution::CacheResizeVmmOutcome {
+            active_device_pages: target_pages,
+            active_device_bytes: active_bytes,
+            reclaimed_bytes,
+            restored_bytes,
+        }))
+    }
+    fn rollback_kv_peers(
+        &mut self,
+        previous_pages: u32,
+        _timeout: std::time::Duration,
+    ) -> Result<()> {
+        use crate::execution::SleepController;
+        if self.fail_rollback {
+            let err = Error::execution(ExecutionError::Worker, "injected peer rollback failure");
+            self.poisoned = Some(err.clone());
+            return Err(err);
+        }
+        for peer in self.peers.iter().flatten() {
+            peer.resize_device_kv(previous_pages)?;
+        }
+        Ok(())
+    }
+    fn poison_peer_state(&mut self, error: Error) {
+        self.poisoned = Some(error);
+    }
+    fn close(&mut self) -> Shutdown {
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }
+}
+
+#[test]
+fn worker_multi_host_balloon_align_shrink_grow_bytes_and_status() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(16);
+
+    // Rank 0 has granule=4 (2 MiB/page); peer 1 has granule=6 (4 MiB/page).
+    // Fixed-point cross-host boundaries are 12 and 16 pages; cluster page_bytes = 6 MiB.
+    let rank0 = Arc::new(MockBalloonController::new(16, 2 << 20, 4, 4));
+    let peer1 = Arc::new(MockBalloonController::new(16, 4 << 20, 6, 6));
+    *worker.sleep_controller.lock().unwrap() = Some(rank0.clone());
+    let mut exec = MultiHostBalloonExecutor::new(&fixture.config, vec![Some(peer1.clone())]);
+
+    // SyncCacheCapacity populates cluster-summed GET /v1/cache/capacity status.
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::SyncCacheCapacity(reply_tx))
+        .unwrap();
+    reply_rx.recv().unwrap().unwrap();
+    let status = worker.sleep_state().balloon;
+    assert!(status.supported);
+    assert_eq!(status.max_device_pages, 16);
+    assert_eq!(status.active_device_pages, 16);
+    assert_eq!(status.page_bytes, 6 << 20);
+    assert_eq!(status.max_device_bytes, 16 * (6 << 20));
+    assert_eq!(status.active_device_bytes, 16 * (6 << 20));
+    assert_eq!(status.granule_pages, 6);
+
+    // TargetPages(5) rounds up across both hosts to LCM(4, 6) = 12 pages, even when a real
+    // submitted frame is in flight at entry (quiesce_executor_steps_for_control drains it before
+    // querying peers without dropping the active request).
+    let (live_inc, _live_gen) = fixture.incoming(vec![10; 64], 16);
+    worker.pending.push_back(live_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    let live_h = worker.active.iter().flatten().next().unwrap().request;
+    let plan = worker.scheduler.plan().expect("initial init plan");
+    let fence = Fence(exec.fence + 1);
+    exec.fence = fence.0;
+    worker.scheduler.commit(&plan, fence).unwrap();
+    let mut plan_done = completion(&worker, &plan, fence.0, None);
+    plan_done.graph_index = exec
+        .manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == plan.kind)
+        .unwrap();
+    exec.outstanding_frames = 1;
+    exec.pending_completion = Some(plan_done);
+    let shrunk = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(5),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(shrunk.previous_device_pages, 16);
+    assert_eq!(shrunk.active_device_pages, 12);
+    assert_eq!(shrunk.active_device_bytes, 12 * (6 << 20));
+    assert_eq!(shrunk.max_device_bytes, 16 * (6 << 20));
+    assert_eq!(shrunk.reclaimed_bytes, 4 * (6 << 20));
+    assert_eq!(shrunk.restored_bytes, 0);
+    assert_eq!(*rank0.active_device_pages.lock().unwrap(), 12);
+    assert_eq!(*peer1.active_device_pages.lock().unwrap(), 12);
+    assert_eq!(worker.scheduler.device_page_capacity(), 12);
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let after_shrink = worker.sleep_state().balloon;
+    assert_eq!(after_shrink.active_device_pages, 12);
+    assert_eq!(after_shrink.active_device_bytes, 12 * (6 << 20));
+    assert_eq!(after_shrink.reclaimed_bytes, 4 * (6 << 20));
+
+    // TargetBytes(72 MiB + 1) binary-searches cross-host boundaries and resolves to 16 pages.
+    let grown = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetBytes(12 * (6 << 20) + 1),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grown.previous_device_pages, 12);
+    assert_eq!(grown.active_device_pages, 16);
+    assert_eq!(grown.active_device_bytes, 16 * (6 << 20));
+    assert_eq!(grown.restored_bytes, 4 * (6 << 20));
+    assert_eq!(*rank0.active_device_pages.lock().unwrap(), 16);
+    assert_eq!(*peer1.active_device_pages.lock().unwrap(), 16);
+
+    // Negative DeltaBytes shrinks across hosts; positive DeltaBytes grows back.
+    let shrunk_delta = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::DeltaBytes(-(4 * (6 << 20) as i64)),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(shrunk_delta.active_device_pages, 12);
+    let grown_delta = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::DeltaBytes(4 * (6 << 20) as i64),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grown_delta.active_device_pages, 16);
+    let _ = worker.scheduler.cancel(live_h);
+}
+
+#[test]
+fn worker_multi_host_balloon_rank0_oom_rolls_back_peers_and_incompatibilities_fail_closed() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let health = AtomicBool::new(true);
+    let mut worker = fixture.worker(rx);
+    worker.attach_health(&health);
+    worker.scheduler.set_device_pages(16);
+
+    let rank0 = Arc::new(MockBalloonController::new(16, 2 << 20, 4, 4));
+    let peer1 = Arc::new(MockBalloonController::new(16, 2 << 20, 4, 4));
+    *worker.sleep_controller.lock().unwrap() = Some(rank0.clone());
+    let mut exec = MultiHostBalloonExecutor::new(&fixture.config, vec![Some(peer1.clone())]);
+
+    // Shrink both hosts to 8 pages.
+    worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(*rank0.active_device_pages.lock().unwrap(), 8);
+    assert_eq!(*peer1.active_device_pages.lock().unwrap(), 8);
+
+    // 1. Rank-0 OOM on grow after peer already grew 8 -> 16 rolls peer back to 8 cleanly.
+    *rank0.fail_next_error.lock().unwrap() = Some(Error::admission(
+        AdmissionError::Capacity,
+        "rank 0 VRAM OOM during grow",
+    ));
+    let oom = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(16),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(oom, Error::Admission(AdmissionError::Capacity(_))),
+        "{oom:?}"
+    );
+    assert!(exec.poisoned.is_none());
+    assert_eq!(*rank0.active_device_pages.lock().unwrap(), 8);
+    assert_eq!(
+        *peer1.active_device_pages.lock().unwrap(),
+        8,
+        "peer1 must roll back to 8"
+    );
+    assert_eq!(worker.sleep_state().balloon.active_device_pages, 8);
+    assert!(worker.sleep_state().balloon.supported);
+
+    // 2. Peer with mismatched resizable_device_end or unsupported None reports supported=false.
+    exec.peer_resizable_end_override = Some(12);
+    let mismatch = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(16),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(mismatch, Error::Admission(AdmissionError::Feature(_))),
+        "{mismatch:?}"
+    );
+    assert!(!worker.sleep_state().balloon.supported);
+    exec.peer_resizable_end_override = None;
+
+    exec.peers = vec![None];
+    let unsupported = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(16),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(unsupported, Error::Admission(AdmissionError::Feature(_))),
+        "{unsupported:?}"
+    );
+    assert!(!worker.sleep_state().balloon.supported);
+
+    // 3. Incompatible cross-host granules whose fixed-point min == max report supported=false.
+    let incompatible_peer = Arc::new(MockBalloonController::new(16, 2 << 20, 10, 10));
+    *incompatible_peer.active_device_pages.lock().unwrap() = 8;
+    exec.peers = vec![Some(incompatible_peer)];
+    let no_band = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(16),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(no_band, Error::Admission(AdmissionError::Feature(_))),
+        "{no_band:?}"
+    );
+    assert!(!worker.sleep_state().balloon.supported);
+
+    // 4. Rank-0 OOM with failed peer rollback fails closed with Execution error and clears status.
+    exec.peers = vec![Some(peer1.clone())];
+    exec.fail_rollback = true;
+    *rank0.fail_next_error.lock().unwrap() = Some(Error::admission(
+        AdmissionError::Capacity,
+        "rank 0 VRAM OOM during grow",
+    ));
+    let fatal = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(16),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
+    assert!(exec.poisoned.is_some());
+    assert!(!worker.sleep_state().balloon.supported);
+}
+
+#[test]
+fn worker_multi_host_sync_cache_capacity_retries_after_in_flight_work_drains_and_propagates_poison() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let health = AtomicBool::new(true);
+    let mut worker = fixture.worker(rx);
+    worker.attach_health(&health);
+    worker.scheduler.set_device_pages(16);
+
+    let rank0 = Arc::new(MockBalloonController::new(16, 2 << 20, 4, 4));
+    let peer1 = Arc::new(MockBalloonController::new(16, 4 << 20, 4, 4));
+    *worker.sleep_controller.lock().unwrap() = Some(rank0.clone());
+    let mut exec = MultiHostBalloonExecutor::new(&fixture.config, vec![Some(peer1.clone())]);
+
+    // 1. SyncCacheCapacity arriving while a frame is outstanding records a pending retry instead
+    //    of permanently dropping initial GET /v1/cache/capacity status.
+    exec.outstanding_frames = 1;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::SyncCacheCapacity(reply_tx))
+        .unwrap();
+    reply_rx.recv().unwrap().unwrap();
+    assert!(worker.pending_cache_capacity_sync);
+    assert!(!worker.sleep_state().balloon.supported);
+
+    // Once the in-flight frame drains, the next idle retry populates cluster-summed status.
+    exec.outstanding_frames = 0;
+    worker.maybe_retry_cache_capacity_sync(&mut exec).unwrap();
+    assert!(!worker.pending_cache_capacity_sync);
+    let status = worker.sleep_state().balloon;
+    assert!(status.supported);
+    assert_eq!(status.page_bytes, 6 << 20);
+    assert_eq!(status.max_device_bytes, 16 * (6 << 20));
+
+    // 2. A fatal coordinator poison during deferred sync propagates and clears worker health.
+    exec.poisoned = Some(Error::execution(
+        ExecutionError::Worker,
+        "peer control socket broken",
+    ));
+    worker.pending_cache_capacity_sync = true;
+    let err = worker
+        .maybe_retry_cache_capacity_sync(&mut exec)
+        .unwrap_err();
+    assert!(matches!(err, Error::Execution(_)), "{err:?}");
+    assert!(!health.load(Ordering::Acquire), "fatal deferred sync must clear worker health");
+    assert!(!worker.sleep_state().balloon.supported);
+}
+
+#[test]
+fn worker_multi_host_balloon_active_page_divergence_poisons_and_clears_health() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let health = AtomicBool::new(true);
+    let mut worker = fixture.worker(rx);
+    worker.attach_health(&health);
+    worker.scheduler.set_device_pages(16);
+
+    let rank0 = Arc::new(MockBalloonController::new(16, 2 << 20, 4, 4));
+    let diverged_peer = Arc::new(MockBalloonController::new(16, 2 << 20, 4, 4));
+    // Simulate a split live VMM mapping: identical max_device_pages (16) and resizable_device_end
+    // (16), but peer 1 reports active_device_pages = 8 while rank 0 has 16.
+    *diverged_peer.active_device_pages.lock().unwrap() = 8;
+    *worker.sleep_controller.lock().unwrap() = Some(rank0);
+    let mut exec = MultiHostBalloonExecutor::new(&fixture.config, vec![Some(diverged_peer)]);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let err = worker
+        .handle_admin_command(&mut exec, AdminCommand::SyncCacheCapacity(reply_tx))
+        .expect_err("live active_device_pages divergence must fail closed with Error::Execution");
+    assert!(matches!(err, Error::Execution(_)), "{err:?}");
+    let reply_err = reply_rx.recv().unwrap().unwrap_err();
+    assert!(matches!(reply_err, Error::Execution(_)), "{reply_err:?}");
+    assert!(
+        exec.poisoned.is_some(),
+        "live active_device_pages divergence must poison coordinator"
+    );
+    assert!(
+        !health.load(Ordering::Acquire),
+        "live active_device_pages divergence must clear worker health"
+    );
+    assert!(!worker.sleep_state().balloon.supported);
+}
+
+#[test]
+fn balloon_waits_for_cancelled_image_replies_and_rejects_undrained_streams() {
+    use std::time::Duration;
+
+    for (grow, undrained) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new();
+        let (_tx, rx) = mpsc::channel();
+        let mut worker = fixture.worker(rx);
+        worker.scheduler.set_device_pages(16);
+        let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+        let timeout = Duration::from_secs(1);
+        if grow {
+            worker
+                .handle_balloon(&mut exec, CacheCapacityTarget::TargetPages(8), timeout)
+                .unwrap();
+            controller.calls.lock().unwrap().clear();
+        }
+        let target = CacheCapacityTarget::TargetPages(if grow { 16 } else { 8 });
+        let (incoming, generation) = fixture.incoming(vec![0; 8], 4);
+        worker.pending.push_back(incoming);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let (reply, replies) = mpsc::sync_channel(1);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: None,
+            receiver: Some(replies),
+            stop: Arc::new(AtomicBool::new(false)),
+            undrained: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        for cancelled in [false, true] {
+            generation.cancelled.store(cancelled, Ordering::Release);
+            let err = worker
+                .handle_balloon(&mut exec, target, Duration::ZERO)
+                .unwrap_err();
+            assert!(matches!(err, Error::Admission(AdmissionError::Conflict(_))));
+            assert_eq!(worker.active[0].is_none(), cancelled);
+            assert_eq!(worker.preparing_image, Some(handle));
+            assert!(controller.calls.lock().unwrap().is_empty());
+        }
+
+        if undrained {
+            let failure = Error::execution(ExecutionError::Drain, "image stream did not drain");
+            reply.send((handle, Err(failure))).unwrap();
+            let err = worker.handle_balloon(&mut exec, target, timeout).unwrap_err();
+            assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+            assert!(worker.has_undrained_image_preparation());
+            assert!(controller.calls.lock().unwrap().is_empty());
+            assert_eq!(worker.scheduler.device_page_capacity(), if grow { 8 } else { 16 });
+        } else {
+            reply.send((handle, Ok(None))).unwrap();
+            worker.handle_balloon(&mut exec, target, timeout).unwrap();
+            let pages = if grow { 16 } else { 8 };
+            assert_eq!(*controller.calls.lock().unwrap(), [("balloon", pages)]);
+        }
+        assert_eq!(worker.preparing_image, None);
+    }
+}
+
+#[test]
+fn balloon_status_loses_geometry_on_sleep_downgrade_or_wake_failure() {
+    use crate::execution::SleepLevel::{Level1, Level2};
+    use std::time::Duration;
+
+    for (asleep, wake) in [(false, false), (true, false), (true, true)] {
+        let fixture = Fixture::new();
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let mut worker = fixture.worker(rx);
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+        let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+        let timeout = Duration::from_secs(2);
+        if asleep {
+            worker.attach_store(Some(Box::new(FakeStore::new(None))));
+            unpinned_checkpoint(&mut worker, 1, 64);
+            worker.handle_sleep(&mut exec, Level1, timeout, None, Some(true)).unwrap();
+        }
+        assert!(worker.sleep_state().balloon.supported);
+        controller.fail_next_transition.store(true, Ordering::Release);
+        let err = if wake {
+            worker.handle_wake(&mut exec, crate::execution::WakeMode::Blocking).unwrap_err()
+        } else {
+            worker.handle_sleep(&mut exec, Level2, timeout, None, Some(false)).unwrap_err()
+        };
+        assert!(matches!(err, Error::Execution(_)));
+        let state = worker.sleep_state();
+        assert_eq!(state.balloon, crate::execution::CacheCapacityStatus::default());
+        assert_eq!(state.sleep.warm_sleep_prefixes, usize::from(asleep));
+    }
+}
+
+#[test]
+fn worker_balloon_status_reports_unsupported_after_a_poisoning_vmm_failure() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    let status = worker.sleep_state().balloon;
+    assert!(status.supported);
+    assert_eq!(status.active_device_pages, 4);
+
+    // A grow whose VMM transition fails poisons the controller, which then reports no geometry.
+    controller.fail_next_transition.store(true, Ordering::Release);
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Execution(_)), "{err:?}");
+    assert_eq!(
+        worker.sleep_state().balloon,
+        crate::execution::CacheCapacityStatus::default(),
+        "a poisoned controller must be reported unsupported while awake"
+    );
+
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Feature(_))),
+        "{err:?}"
+    );
+    assert!(!worker.sleep_state().balloon.supported);
+}
+
+#[test]
+fn worker_balloon_shrink_retires_checkpoints_whose_snapshot_rows_alias_the_hole() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    // Snapshot 0 aliases device pages [6..8); the other rows alias host-tier pages.
+    worker
+        .scheduler
+        .share_snapshot_pages(&[6..8, 8..10, 10..12, 9..11])
+        .unwrap();
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    let mut next_fence = 1u64;
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![40; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let mut checkpoint = None;
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(next_fence);
+        next_fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        let recs = match plan.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                completion(&worker, &plan, f.0, None).records
+            }
+            GraphKind::Prefill | GraphKind::Decode => {
+                completion(&worker, &plan, f.0, Some(9)).records
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        };
+        for out in worker
+            .scheduler
+            .complete(f, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, f).unwrap();
+        }
+        if worker.scheduler.request(h).unwrap().phase == RequestPhase::Finishing {
+            checkpoint = worker.scheduler.finish(h).unwrap();
+            break;
+        }
+    }
+    let checkpoint = checkpoint.expect("request must publish a checkpoint");
+    let snapshot = worker.scheduler.cache().checkpoint(checkpoint).unwrap().snapshot();
+    assert_eq!(snapshot, crate::cache::SnapshotId(0));
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(checkpoint)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| p.0 < 4),
+        "only the snapshot row may alias the hole"
+    );
+    exec.fence = next_fence;
+
+    // Hole [4..8) intersects snapshot 0, whose row cannot migrate: the drain must retire the
+    // owning checkpoint and withhold the snapshot before the VMM unmaps the hole.
+    let shrunk = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(shrunk.active_device_pages, 4);
+    assert!(worker.scheduler.cache().checkpoint(checkpoint).is_err());
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 4);
+    assert_eq!(worker.scheduler.ballooned_snapshot_count(), 1);
+    assert_eq!(worker.scheduler.free_snapshot_count(), 3);
+
+    let grown = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grown.active_device_pages, 8);
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 0);
+    assert_eq!(worker.scheduler.ballooned_snapshot_count(), 0);
+    assert_eq!(worker.scheduler.free_snapshot_count(), 4);
+}
+
+#[test]
+fn sleep_status_snapshot_pairs_warm_prefixes_with_sleep_and_wake() {
+    use crate::execution::SleepLevel::{Level1, Level2};
+
+    let (tx, rx) = mpsc::sync_channel(4);
+    let http = http_state(tx, None);
+    let stop = AtomicBool::new(false);
+    let mut worker = worker_for_http_state(&http, &stop, rx);
+    http.runtime
+        .attach_sleep_controller(Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2)));
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    unpinned_checkpoint(&mut worker, 1, 64);
+    let mut exec = SyncBalloonExecutor::new(http.runtime.config());
+    let snapshot = || {
+        let state = http.runtime.healthy_sleep_snapshot().unwrap();
+        assert_eq!(
+            state.sleep.warm_sleep_prefixes,
+            usize::from(state.sleep.is_sleeping)
+        );
+        assert_eq!(state.balloon.active_device_pages, 16);
+        state.sleep.level
+    };
+    assert_eq!(snapshot(), None);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..1024 {
+                let _ = snapshot();
+            }
+        });
+        for level in [Level1, Level1, Level2] {
+            let report = worker
+                .handle_sleep(&mut exec, level, std::time::Duration::from_secs(1), None, Some(true))
+                .unwrap();
+            assert_eq!(report.warm_preserved_checkpoints, 1);
+            assert_eq!(snapshot(), Some(level.as_u8()));
+        }
+        let wake = worker.handle_wake(&mut exec, crate::execution::WakeMode::Blocking).unwrap();
+        assert_eq!(wake.warm_preserved_checkpoints, 1);
+    });
+    assert_eq!(snapshot(), None);
+}
+
+#[test]
+fn worker_warm_index_sleep_flushes_publications_and_preserves_prefix_lineage() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    let mut next_fence = 1u64;
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![77; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(next_fence);
+        next_fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(9);
+        let recs = completion(&worker, &plan, f.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(f, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, f).unwrap();
+        }
+    }
+    let _cp = worker.scheduler.finish(h).unwrap().unwrap();
+    assert_eq!(worker.scheduler.resident_prefix_keys().len(), 1);
+
+    let sleep_rep = worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            std::time::Duration::from_secs(2),
+            None,
+            Some(true),
+        )
+        .unwrap();
+    assert_eq!(sleep_rep.warm_preserved_checkpoints, 1);
+    assert_eq!(worker.sleep_state().sleep.warm_sleep_prefixes, 1);
+    assert!(
+        !fake_store(&mut worker).stored.is_empty(),
+        "warm-index sleep must flush pending publications to attached host store before unmapping VRAM"
+    );
+
+    let wake_rep = worker.handle_wake(&mut exec, crate::execution::WakeMode::Blocking).unwrap();
+    assert_eq!(wake_rep.warm_preserved_checkpoints, 1);
+    assert_eq!(worker.sleep_state().sleep.warm_sleep_prefixes, 0);
+
+    let cold_rep = worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            std::time::Duration::from_secs(2),
+            None,
+            Some(false),
+        )
+        .unwrap();
+    assert_eq!(cold_rep.warm_preserved_checkpoints, 0);
+    assert_eq!(worker.sleep_state().sleep.warm_sleep_prefixes, 0);
+    let cold_wake = worker.handle_wake(&mut exec, crate::execution::WakeMode::Blocking).unwrap();
+    assert_eq!(cold_wake.warm_preserved_checkpoints, 0);
+}
+
+#[tokio::test]
+async fn http_sleep_reports_warm_prefixes_without_cache_resize_support() {
+    let harness = ControlledWakeHarness::start(false).await;
+    let (_tx, rx) = mpsc::sync_channel(4);
+    let stop = AtomicBool::new(false);
+    let mut worker = worker_for_http_state(&harness.state, &stop, rx);
+    let mut exec = SyncBalloonExecutor::new(harness.model.config());
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    unpinned_checkpoint(&mut worker, 1, 64);
+    worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level2,
+            std::time::Duration::from_secs(1),
+            None,
+            Some(true),
+        )
+        .unwrap();
+    let (code, sleep) = harness.send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(sleep["warm_sleep_prefixes"], 1);
+    let (code, capacity) = harness.send("GET", "/v1/cache/capacity", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(capacity["supported"], false);
+    assert!(capacity.get("warm_sleep_prefixes").is_none());
+    harness.release_tx.send(()).unwrap();
+    let wake = worker.handle_wake(&mut exec, crate::execution::WakeMode::Blocking).unwrap();
+    assert_eq!(wake.warm_preserved_checkpoints, 1);
+    let (code, awake) = harness.send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(awake["warm_sleep_prefixes"], 0);
+    drop(worker);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_cache_capacity_endpoint_enforces_auth_validation_and_round_trip() {
+    use crate::execution::SleepController;
+    use crate::server::HttpState;
+    use tokio::sync::Semaphore;
+
+    let fixture = Fixture::new();
+    let (sender, _rx) = mpsc::sync_channel::<WorkerMessage>(8);
+    let (admin_tx, admin_rx) = mpsc::sync_channel::<AdminCommand>(8);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
+    let mock_balloon = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    sleep_state.lock().unwrap().set_geometry(mock_balloon.cache_capacity_geometry());
+    let admin_balloon = Arc::clone(&mock_balloon);
+    let admin_sleep_state = Arc::clone(&sleep_state);
+    let _admin_worker = std::thread::spawn(move || {
+        while let Ok(cmd) = admin_rx.recv() {
+            match cmd {
+                AdminCommand::Balloon {
+                    target: CacheCapacityTarget::TargetPages(6),
+                    reply,
+                    ..
+                } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Capacity,
+                        "out of device memory while mapping KV cache chunks",
+                    )));
+                }
+                AdminCommand::Balloon { target, reply, .. } => {
+                    let geom = admin_balloon.cache_capacity_geometry().unwrap();
+                    let aligned_res = match target {
+                        CacheCapacityTarget::TargetPages(p) => {
+                            admin_balloon.align_cache_capacity_pages(p)
+                        }
+                        CacheCapacityTarget::TargetBytes(b) => {
+                            admin_balloon.align_cache_capacity_bytes(b)
+                        }
+                        CacheCapacityTarget::DeltaBytes(d) => {
+                            let desired =
+                                (geom.active_device_bytes as i128 + d as i128).max(0) as u64;
+                            admin_balloon.align_cache_capacity_bytes(desired)
+                        }
+                    };
+                    let res = aligned_res.and_then(|aligned| {
+                        let vmm = admin_balloon.resize_device_kv(aligned)?;
+                        let geometry = admin_balloon.cache_capacity_geometry();
+                        admin_sleep_state.lock().unwrap().set_geometry(geometry);
+                        Ok(crate::execution::CacheResizeOutcome {
+                            previous_device_pages: geom.active_device_pages,
+                            active_device_pages: vmm.active_device_pages,
+                            max_device_pages: geom.max_device_pages,
+                            active_device_bytes: vmm.active_device_bytes,
+                            max_device_bytes: geom.max_device_bytes,
+                            reclaimed_bytes: vmm.reclaimed_bytes,
+                            restored_bytes: vmm.restored_bytes,
+                            migrated_pages: 0,
+                            evicted_pages: 0,
+                            elapsed_ms: 1,
+                        })
+                    });
+                    let _ = reply.send(res);
+                }
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                }
+                AdminCommand::Sleep { reply, .. } => {
+                    let _ = reply.send(Ok(SleepReport::default()));
+                }
+                AdminCommand::Wake { reply, .. } => {
+                    let _ = reply.send(Ok(WakeReport::default()));
+                }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Feature,
+                        "pool scope info unused in mock",
+                    )));
+                }
+                AdminCommand::SyncCacheCapacity(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+        has_grammar_delivery: false,
+    });
+    model.attach_sleep_controller(mock_balloon);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        videos: None,
+        voice_store: None,
+        continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+        served_names: Vec::new(),
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
+        max_body_bytes: 128 * 1024,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: Some("secret-resize-key".into()),
+        allowed_origins: Vec::new(),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str,
+                     path: &'static str,
+                     auth: Option<&'static str>,
+                     body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(token) = auth {
+                req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            req.push_str("\r\n");
+            req.push_str(body);
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (status, body.to_owned())
+        })
+        .await
+        .unwrap()
+    };
+
+    assert_eq!(send("GET", "/v1/cache/capacity", None, "").await.0, 401);
+    assert_eq!(
+        send("POST", "/v1/cache/capacity", None, r#"{"target_device_pages":4}"#)
+            .await
+            .0,
+        401
+    );
+    // The control limit applies even when the server accepts larger generation bodies.
+    let oversized = std::str::from_utf8(&[b' '; crate::server::CONTROL_MAX_BODY_BYTES + 1]).unwrap();
+    let (status, body) =
+        send("POST", "/v1/cache/capacity", Some("secret-resize-key"), oversized).await;
+    assert_eq!(status, 413);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"error": {
+            "type": "invalid_request_error",
+            "message": "request body exceeds limit"
+        }})
+    );
+    let error_of = |(status, body): (u16, String)| {
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        (
+            status,
+            parsed["error"]["type"].as_str().unwrap().to_owned(),
+            parsed["error"]["code"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(
+        error_of(send("POST", "/v1/cache/capacity", Some("secret-resize-key"), "{}").await),
+        (400, "invalid_request_error".to_owned(), "invalid_request".to_owned())
+    );
+    assert_eq!(
+        error_of(
+            send(
+                "POST",
+                "/v1/cache/capacity",
+                Some("secret-resize-key"),
+                r#"{"target_device_pages":6}"#,
+            )
+            .await
+        ),
+        (503, "server_error".to_owned(), "capacity_exhausted".to_owned())
+    );
+    assert_eq!(
+        send(
+            "POST",
+            "/v1/cache/capacity",
+            Some("secret-resize-key"),
+            r#"{"target_kv_bytes":8388608,"delta_bytes":-4194304}"#
+        )
+        .await
+        .0,
+        400
+    );
+
+    let (st, body) = send("GET", "/v1/cache/capacity", Some("secret-resize-key"), "").await;
+    assert_eq!(st, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["supported"], true);
+    assert!(parsed.get("warm_sleep_prefixes").is_none());
+    assert_eq!(parsed["active_device_pages"], 8);
+    assert_eq!(parsed["max_device_pages"], 8);
+
+    let (st, body) = send(
+        "POST",
+        "/v1/cache/capacity",
+        Some("secret-resize-key"),
+        r#"{"target_device_pages":4}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["active_device_pages"], 4);
+    assert_eq!(parsed["reclaimed_bytes"], 8 * 1024 * 1024);
+
+    let (st, body) = send(
+        "POST",
+        "/v1/cache/capacity",
+        Some("secret-resize-key"),
+        r#"{"delta_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["active_device_pages"], 8);
+    assert_eq!(parsed["restored_bytes"], 8 * 1024 * 1024);
+
+    serving.abort();
+}
+
+
+#[test]
+fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_migrations() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct AsyncQuiesceExecutor {
+        manifest: ExecutionManifest,
+        outstanding_polls: Arc<AtomicUsize>,
+        sync_idle_calls: Arc<AtomicUsize>,
+        pending_migration: Option<(Vec<(crate::cache::PageId, crate::cache::PageId)>, usize)>,
+        fail_migration_poll: bool,
+        fence: u64,
+    }
+
+    impl RuntimeExecutor for AsyncQuiesceExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn next_fence(&self) -> Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(self.fence + 1))
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            true
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<crate::cache::Fence>> {
+            self.fence += 1;
+            Ok(Some(crate::cache::Fence(self.fence)))
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            let cur = self.outstanding_polls.load(Ordering::Acquire);
+            if cur > 0 {
+                self.outstanding_polls.store(cur - 1, Ordering::Release);
+            }
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.outstanding_polls.load(Ordering::Acquire)
+        }
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            _priority: crate::offload::OffloadPriority,
+            _required_fence: crate::cache::Fence,
+        ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+            self.pending_migration = Some((pairs.to_vec(), 1));
+            Ok(crate::execution::kv_migration::KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(
+            &mut self,
+        ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+            let Some((_, ref mut polls_left)) = self.pending_migration else {
+                return Ok(None);
+            };
+            if *polls_left > 0 {
+                *polls_left -= 1;
+                return Ok(None);
+            }
+            let _ = self.pending_migration.take();
+            if self.fail_migration_poll {
+                return Ok(Some(crate::execution::kv_migration::KvMigrationOutcome {
+                    result: Err(Error::execution(
+                        ExecutionError::Worker,
+                        "injected async KV copy failure",
+                    )),
+                    drained: true,
+                }));
+            }
+            Ok(Some(crate::execution::kv_migration::KvMigrationOutcome {
+                result: Ok(()),
+                drained: true,
+            }))
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn synchronize_idle(&self) -> Result<()> {
+            self.sync_idle_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    struct CheckingBalloonController {
+        inner: MockBalloonController,
+        transitioning: Arc<AtomicBool>,
+        outstanding_polls: Arc<AtomicUsize>,
+        sync_idle_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::execution::SleepController for CheckingBalloonController {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            self.inner.validate(level)
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            self.inner.status()
+        }
+        fn sleep(&self, level: crate::execution::SleepLevel) -> Result<crate::execution::SleepOutcome> {
+            self.inner.sleep(level)
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            self.inner.wake()
+        }
+        fn cache_capacity_geometry(&self) -> Option<crate::execution::CacheCapacityVmmGeometry> {
+            self.inner.cache_capacity_geometry()
+        }
+        fn align_cache_capacity_pages(&self, target: u32) -> Result<u32> {
+            self.inner.align_cache_capacity_pages(target)
+        }
+        fn align_cache_capacity_bytes(&self, target: u64) -> Result<u32> {
+            self.inner.align_cache_capacity_bytes(target)
+        }
+        fn resize_device_kv(&self, target: u32) -> Result<crate::execution::CacheResizeVmmOutcome> {
+            assert!(self.transitioning.load(Ordering::Acquire));
+            assert_eq!(
+                self.outstanding_polls.load(Ordering::Acquire),
+                0,
+                "executor must drain to outstanding()==0 before resizing KV cache mappings"
+            );
+            assert!(
+                self.sync_idle_calls.load(Ordering::Acquire) > 0,
+                "executor.synchronize_idle() must run before resizing KV cache mappings"
+            );
+            self.inner.resize_device_kv(target)
+        }
+    }
+
+    // Part A: successful async Pending migration + non-zero outstanding() quiesce.
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let transitioning = Arc::new(AtomicBool::new(false));
+    let mut worker = fixture.worker(rx);
+    worker.balloon_transitioning = Some(&transitioning);
+    let outstanding = Arc::new(AtomicUsize::new(2));
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let controller = Arc::new(CheckingBalloonController {
+        inner: MockBalloonController::new(8, 2 << 20, 2, 2),
+        transitioning: transitioning.clone(),
+        outstanding_polls: Arc::clone(&outstanding),
+        sync_idle_calls: Arc::clone(&sync_calls),
+    });
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+    let mut exec = AsyncQuiesceExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        outstanding_polls: Arc::clone(&outstanding),
+        sync_idle_calls: Arc::clone(&sync_calls),
+        pending_migration: None,
+        fail_migration_poll: false,
+        fence: 0,
+    };
+
+    // Place a ready idle checkpoint on upper pages [4..6) while keeping pages [0..4) free.
+    let spacer_a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![1; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let spacer_b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![11; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let upper = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![2; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    worker.scheduler.cancel(spacer_a).unwrap();
+    worker.scheduler.cancel(spacer_b).unwrap();
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _ = worker.scheduler.finish(upper).unwrap();
+
+    let out = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(out.active_device_pages, 4);
+    assert_eq!(out.migrated_pages, 1, "must credit exact committed async pages");
+    assert!(!transitioning.load(Ordering::Acquire));
+    assert_eq!(sync_calls.load(Ordering::Acquire), 1);
+
+    // Tiny negative delta_bytes (-1 byte) must never accidentally grow mapped pages even if
+    // rounding/alignment raises raw_target_pages above current.
+    let neg_noop = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::DeltaBytes(-1),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(
+        neg_noop.active_device_pages <= 4 && neg_noop.restored_bytes == 0,
+        "negative delta_bytes must never grow mapped device pages: {neg_noop:?}"
+    );
+
+    // Grow back also quiesces outstanding work before calling resize_device_kv.
+    outstanding.store(2, Ordering::Release);
+    let grow = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grow.active_device_pages, 8);
+    assert_eq!(sync_calls.load(Ordering::Acquire), 2);
+    assert!(!transitioning.load(Ordering::Acquire));
+
+    // Part B: async migration poll error must cleanly roll back scheduler shrink ceiling.
+    exec.fail_migration_poll = true;
+    // Create another upper checkpoint so migration runs.
+    let spacer2a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![3; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let spacer2b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![13; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let upper2 = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![4; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    worker.scheduler.cancel(spacer2a).unwrap();
+    worker.scheduler.cancel(spacer2b).unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(8);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _ = worker.scheduler.finish(upper2).unwrap();
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Execution(ExecutionError::Worker(_))),
+        "expected migration error, got {err:?}"
+    );
+    assert_eq!(
+        worker.scheduler.device_page_capacity(),
+        8,
+        "drain-loop error must unconditionally roll back provisional shrink ceiling"
+    );
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 0);
+}
+
+#[test]
+fn worker_warm_index_sleep_fails_closed_on_timeout_and_excludes_unstored_checkpoints() {
+    struct RejectingOrStuckStore {
+        mode_stuck: bool,
+        outbound: usize,
+    }
+
+    impl flare_selene::HostStore for RejectingOrStuckStore {
+        fn lookup(
+            &mut self,
+            _history: &dyn flare_selene::History,
+            _resident: u64,
+            _before: u64,
+        ) -> Option<flare_selene::HostHit> {
+            None
+        }
+        fn store(
+            &mut self,
+            _checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> std::result::Result<flare_selene::StoreOutcome, flare_selene::Error> {
+            if self.mode_stuck {
+                self.outbound += 1;
+                Ok(flare_selene::StoreOutcome::Queued)
+            } else {
+                Ok(flare_selene::StoreOutcome::Oversize)
+            }
+        }
+        fn fetch(
+            &mut self,
+            _hit: flare_selene::HostHit,
+            _ticket: flare_selene::InboundTicket,
+        ) -> std::result::Result<(), flare_selene::Error> {
+            Ok(())
+        }
+        fn poll(
+            &mut self,
+            _events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> std::result::Result<(), flare_selene::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            flare_selene::StoreStats {
+                outbound_in_flight: self.outbound,
+                ..Default::default()
+            }
+        }
+        fn close(&mut self) -> std::result::Result<(), flare_selene::Error> {
+            Ok(())
+        }
+    }
+
+    // 1. Oversize (never stored): warm_index sleep succeeds cleanly and reports 0 preserved keys.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.snapshots = 4;
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let mut worker = fixture.worker(rx);
+        let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        worker.attach_store(Some(Box::new(RejectingOrStuckStore {
+            mode_stuck: false,
+            outbound: 0,
+        })));
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![88; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                prefill_only: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        let mut f = 1u64;
+        while let Some(plan) = worker.scheduler.plan() {
+            let fence = Fence(f);
+            f += 1;
+            worker.scheduler.commit(&plan, fence).unwrap();
+            let tok = matches!(plan.kind, GraphKind::Prefill).then_some(5);
+            let recs = completion(&worker, &plan, fence.0, tok).records;
+            for out in worker
+                .scheduler
+                .complete(fence, &recs, Default::default())
+                .unwrap()
+            {
+                worker.scheduler.published_output(out.request, fence).unwrap();
+            }
+        }
+        let _ = worker.scheduler.finish(h).unwrap();
+        let rep = worker
+            .handle_sleep(
+                &mut exec,
+                crate::execution::SleepLevel::Level1,
+                std::time::Duration::from_secs(1),
+                None,
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(
+            rep.warm_preserved_checkpoints, 0,
+            "unstored Oversize checkpoints must not be counted as warm_preserved_checkpoints"
+        );
+    }
+
+    // 2. Stuck outbound copy-out: warm_index sleep fails closed with Conflict on timeout.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.snapshots = 4;
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let mut worker = fixture.worker(rx);
+        let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        worker.attach_store(Some(Box::new(RejectingOrStuckStore {
+            mode_stuck: true,
+            outbound: 0,
+        })));
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![89; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                prefill_only: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        let mut f = 1u64;
+        while let Some(plan) = worker.scheduler.plan() {
+            let fence = Fence(f);
+            f += 1;
+            worker.scheduler.commit(&plan, fence).unwrap();
+            let tok = matches!(plan.kind, GraphKind::Prefill).then_some(6);
+            let recs = completion(&worker, &plan, fence.0, tok).records;
+            for out in worker
+                .scheduler
+                .complete(fence, &recs, Default::default())
+                .unwrap()
+            {
+                worker.scheduler.published_output(out.request, fence).unwrap();
+            }
+        }
+        let _ = worker.scheduler.finish(h).unwrap();
+        let err = worker
+            .handle_sleep(
+                &mut exec,
+                crate::execution::SleepLevel::Level1,
+                std::time::Duration::from_millis(20),
+                None,
+                Some(true),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Conflict(_))),
+            "expected Conflict timeout when warm_index flush stalls, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn worker_warm_index_sleep_finishes_when_idle_deferred_stores_cannot_progress_and_refuses_exports() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+    // A full host store defers every publication with `Slabs` while no transfer is in flight,
+    // so its progress counter never advances; a peer asks for an export during the flush.
+    let mut store = FakeStore::new(None);
+    store.store_outcomes = std::iter::repeat_n(
+        flare_selene::StoreOutcome::Retry(flare_selene::StoreReason::Slabs),
+        16,
+    )
+    .collect();
+    worker.attach_store(Some(Box::new(store)));
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![90; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let cp = worker.scheduler.finish(h).unwrap().unwrap();
+    let key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+    fake_store(&mut worker)
+        .events
+        .push_back(export_request(11, key, cp.value(), 0));
+
+    let timeout = std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    let rep = worker
+        .handle_sleep(&mut exec, crate::execution::SleepLevel::Level1, timeout, None, Some(true))
+        .expect("an idle flush whose deferred stores cannot progress must not time out");
+    assert!(
+        started.elapsed() < timeout / 2,
+        "warm_index flush waited {:?} on deferred stores that cannot progress",
+        started.elapsed()
+    );
+    assert_eq!(rep.warm_preserved_checkpoints, 0);
+    let store = fake_store(&mut worker);
+    assert!(!store.stored.is_empty(), "the flush must submit the pending publication");
+    assert_eq!(
+        store.refused,
+        vec![(flare_selene::ExportId(11), flare_selene::ExportRefusal::Busy)],
+        "warm_index flush must refuse exports requested while it runs"
+    );
+}
+
+#[test]
+fn prefix_handoff_direct_claim_bypasses_worth_restore_and_enforces_policy() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 1_000_000);
+    let scope_id = [0x7Bu8; 32];
+
+    // 1. Short 0-page NoStore prompt with ephemeral_salt and high estimated_seconds:
+    //    must skip LookupTicket, bypass worth_restore, restore via direct_manager_hit,
+    //    and evict its transient GPU checkpoint immediately on cancel/finish.
+    let short_tokens: Vec<u32> = (10..22).collect();
+    let eph_salt = format!("{EPHEMERAL_HANDOFF_SALT_PREFIX}fedcba9876543210fedcba9876543210");
+    let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+        fixture.config.identity,
+        std::iter::empty(),
+        Some(eph_salt.as_str()),
+    );
+    history.append(&short_tokens, &[]).unwrap();
+    let short_key = history.key_at(short_tokens.len() as u64).unwrap();
+
+    let mut direct_hit = host_hit(&history, short_tokens.len() as u64);
+    direct_hit.pooled = true;
+    direct_hit.estimated_seconds = 100.0; // Far above worth_restore threshold.
+
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pool_ready = true;
+    store.scope_id = Some(scope_id);
+    store.direct_hit = Some(direct_hit.clone());
+    worker.attach_store(Some(Box::new(store)));
+
+    let (mut inc, gen1) = fixture.incoming_for(
+        short_tokens.clone(),
+        2,
+        PromptData {
+            positions: (0..short_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; short_tokens.len()],
+            ..Default::default()
+        },
+    );
+    inc.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    inc.prompt.prefix_handoff = Some(PrefixHandoff {
+        key: short_key,
+        scope_id,
+        ephemeral: true,
+        ephemeral_salt: Some(eph_salt.clone()),
+        strict: true,
+    });
+    inc.derived_cache_salt = inc.prompt.derive_cache_salt();
+    inc.host_lookup = false;
+
+    sender.send(WorkerMessage::Text(vec![inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).begun.is_empty(), "direct handoff must skip LookupTicket");
+    assert_eq!(fake_store(&mut worker).direct_hits, vec![(short_key, 0, true)]);
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(
+        worker.scheduler.request(worker.active[0].as_ref().unwrap().request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: short_key,
+            result: Ok(128),
+        });
+    assert!(worker.service_store().unwrap());
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let restored_cp = worker.scheduler.request(handle).unwrap().prefix().unwrap();
+    assert!(!worker.scheduler.cache().checkpoint(restored_cp).unwrap().offloadable());
+    assert_eq!(worker.scheduler.request(handle).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+
+    // Cancelling the NoStore handoff request must immediately evict its transient checkpoint.
+    drop(gen1);
+    let _ = worker.drain_and_reap().unwrap();
+    assert_eq!(
+        worker.scheduler.stats().cached_checkpoints,
+        0,
+        "transient NoStore handoff checkpoint must evict immediately when request exits"
+    );
+
+    // 2. Claim failure under strict policy returns AdmissionError::Unavailable (no local prefill).
+    let fail_tokens: Vec<u32> = (30..94).collect();
+    let mut fail_hist = crate::cache::PrefixHistory::new(fixture.config.identity);
+    fail_hist.append(&fail_tokens, &[]).unwrap();
+    let fail_key = fail_hist.key_at(64).unwrap();
+    let mut fail_hit = host_hit(&fail_hist, 64);
+    fail_hit.pooled = true;
+    fake_store(&mut worker).direct_hit = Some(fail_hit);
+
+    let (mut strict_inc, strict_gen) = fixture.incoming_for(
+        fail_tokens.clone(),
+        2,
+        PromptData {
+            positions: (0..fail_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; fail_tokens.len()],
+            ..Default::default()
+        },
+    );
+    strict_inc.prompt.prefix_handoff = Some(PrefixHandoff {
+        key: fail_key,
+        scope_id,
+        ephemeral: false,
+        ephemeral_salt: None,
+        strict: true,
+    });
+    sender.send(WorkerMessage::Text(vec![strict_inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: fail_key,
+            result: Err("claim expired".into()),
+        });
+    assert!(worker.service_store().unwrap());
+    assert!(worker.parked.is_empty(), "strict failure must not requeue for local prefill");
+    assert!(matches!(
+        strict_gen.failure(),
+        Error::Admission(AdmissionError::Unavailable(_))
+    ));
+
+    // 3. Same claim failure under fallback policy requeues without handoff and runs local prefill.
+    let (mut fb_inc, _fb_gen) = fixture.incoming_for(
+        fail_tokens.clone(),
+        2,
+        PromptData {
+            positions: (0..fail_tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; fail_tokens.len()],
+            ..Default::default()
+        },
+    );
+    fb_inc.prompt.prefix_handoff = Some(PrefixHandoff {
+        key: fail_key,
+        scope_id,
+        ephemeral: false,
+        ephemeral_salt: None,
+        strict: false,
+    });
+    sender.send(WorkerMessage::Text(vec![fb_inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: fail_key,
+            result: Err("claim expired".into()),
+        });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.parked.len(), 1, "fallback must requeue for local prefill");
+    assert!(worker.parked[0].0.prompt.prefix_handoff.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let fb_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(
+        worker.scheduler.request(fb_handle).unwrap().phase,
+        RequestPhase::Initialize
+    );
+
+    let prom = worker.metrics.render();
+    assert!(prom.contains("flare_handoff_restore_total{outcome=\"hit\"} 1"));
+    assert!(prom.contains("flare_handoff_restore_total{outcome=\"strict_failed\"} 1"));
+    assert!(prom.contains("flare_handoff_restore_total{outcome=\"fallback\"} 1"));
+    assert!(prom.contains("flare_handoff_fallback_total{reason=\"claim_failed\"} 1"));
+}
+
+#[test]
+fn worker_resize_resolves_target_and_delta_bytes_against_physical_mapped_bytes_on_padded_layout() {
+    const MIB: u64 = 1024 * 1024;
+    const CHUNK_BYTES: u64 = 2 * MIB;
+    const PAGE_BYTES: u64 = 64 * 1024;
+    // 1,000 logical pages (64 KiB each): 31 resizable 32-page (2 MiB) chunks covering [0..992)
+    // plus an 8-page permanently mapped padded top chunk covering [992..1000) that occupies a full
+    // 2 MiB physical VMM allocation.
+    struct PaddedBalloonController {
+        active_device_pages: Mutex<u32>,
+    }
+
+    impl PaddedBalloonController {
+        fn mapped_bytes(active_pages: u32) -> u64 {
+            // 8 top pages permanently mapped (2 MiB) plus 32-page (2 MiB) low chunks.
+            let low_chunks = u64::from(active_pages.saturating_sub(8) / 32);
+            (low_chunks + 1) * CHUNK_BYTES
+        }
+    }
+
+    impl crate::execution::SleepController for PaddedBalloonController {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn sleep(&self, _level: crate::execution::SleepLevel) -> Result<crate::execution::SleepOutcome> {
+            unreachable!()
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            unreachable!()
+        }
+        fn cache_capacity_geometry(&self) -> Option<crate::execution::CacheCapacityVmmGeometry> {
+            let active = *self.active_device_pages.lock().unwrap();
+            Some(crate::execution::CacheCapacityVmmGeometry {
+                max_device_pages: 1000,
+                resizable_device_end: 992,
+                active_device_pages: active,
+                page_bytes: PAGE_BYTES,
+                granule_pages: 32,
+                min_device_pages: 40,
+                max_device_bytes: 32 * CHUNK_BYTES,
+                active_device_bytes: Self::mapped_bytes(active),
+            })
+        }
+        fn align_cache_capacity_pages(&self, target_device_pages: u32) -> Result<u32> {
+            let desired_low = target_device_pages.min(1000).saturating_sub(8);
+            let aligned_low = desired_low.max(32).div_ceil(32).saturating_mul(32).min(992);
+            Ok(aligned_low + 8)
+        }
+        fn align_cache_capacity_bytes(&self, target_device_bytes: u64) -> Result<u32> {
+            for low_chunks in 1..=31u32 {
+                let pages = low_chunks * 32 + 8;
+                if Self::mapped_bytes(pages) >= target_device_bytes {
+                    return Ok(pages);
+                }
+            }
+            Ok(1000)
+        }
+        fn resize_device_kv(&self, target_device_pages: u32) -> Result<crate::execution::CacheResizeVmmOutcome> {
+            let mut active = self.active_device_pages.lock().unwrap();
+            let prev_bytes = Self::mapped_bytes(*active);
+            let next_bytes = Self::mapped_bytes(target_device_pages);
+            *active = target_device_pages;
+            Ok(crate::execution::CacheResizeVmmOutcome {
+                active_device_pages: target_device_pages,
+                active_device_bytes: next_bytes,
+                reclaimed_bytes: prev_bytes.saturating_sub(next_bytes),
+                restored_bytes: next_bytes.saturating_sub(prev_bytes),
+            })
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 1000;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(PaddedBalloonController {
+        active_device_pages: Mutex::new(1000),
+    });
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+    let timeout = std::time::Duration::from_secs(5);
+
+    // Shrink to 40 active pages (chunk 0 [0..32) + padded top [992..1000) = 4 MiB mapped).
+    let shrunk = worker
+        .handle_balloon(&mut exec, CacheCapacityTarget::TargetPages(40), timeout)
+        .unwrap();
+    assert_eq!(shrunk.active_device_pages, 40);
+    assert_eq!(shrunk.active_device_bytes, 4 * MIB);
+
+    // Posting the exact active_device_bytes reported by GET /v1/cache/capacity must be a no-op
+    // (must not allocate another 2 MiB chunk).
+    let reported_bytes = worker.sleep_state.lock().unwrap().balloon.active_device_bytes;
+    assert_eq!(reported_bytes, 4 * MIB);
+    let roundtrip = worker
+        .handle_balloon(&mut exec, CacheCapacityTarget::TargetBytes(reported_bytes), timeout)
+        .unwrap();
+    assert_eq!(roundtrip.active_device_pages, 40);
+    assert_eq!(roundtrip.active_device_bytes, 4 * MIB);
+    assert_eq!(roundtrip.restored_bytes, 0);
+    assert_eq!(roundtrip.reclaimed_bytes, 0);
+
+    // Grow by one 2 MiB chunk to 72 pages (6 MiB mapped), then subtract one chunk (-2 MiB).
+    let grown = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::DeltaBytes(CHUNK_BYTES as i64),
+            timeout,
+        )
+        .unwrap();
+    assert_eq!(grown.active_device_pages, 72);
+    assert_eq!(grown.active_device_bytes, 6 * MIB);
+    assert_eq!(grown.restored_bytes, CHUNK_BYTES);
+
+    let minus_one_chunk = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::DeltaBytes(-(CHUNK_BYTES as i64)),
+            timeout,
+        )
+        .unwrap();
+    assert_eq!(minus_one_chunk.active_device_pages, 40);
+    assert_eq!(minus_one_chunk.active_device_bytes, 4 * MIB);
+    assert_eq!(minus_one_chunk.reclaimed_bytes, CHUNK_BYTES);
+    assert_eq!(minus_one_chunk.restored_bytes, 0);
+}
+
+#[test]
+fn worker_warm_index_sleep_does_not_count_peer_gpu_restore_with_deferred_host_publication() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+
+    let prompt = vec![91u32; 65];
+    let (incoming, mut generation) = fixture.incoming(prompt, 1);
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&incoming.prompt.tokens, &[]).unwrap();
+    let mut peer_gpu_hit = host_hit(&history, 64);
+    peer_gpu_hit.pooled = true;
+    peer_gpu_hit.tier = flare_selene::Tier::Gpu;
+    let key = peer_gpu_hit.key;
+
+    // Pooled store serves the restore from a peer GPU, while host publication stays deferred
+    // (queue full) so no host copy exists when warm_index sleep runs.
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pool_hit = Some(peer_gpu_hit);
+    store.store_outcomes = std::iter::repeat_n(
+        flare_selene::StoreOutcome::Retry(flare_selene::StoreReason::Queue),
+        16,
+    )
+    .collect();
+    worker.attach_store(Some(Box::new(store)));
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    worker.pending.push_back(incoming);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+
+    // Peer-GPU restore completes successfully, setting the restore-cost hint but NOT host_stored.
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key,
+            result: Ok(1 << 20),
+        });
+    assert!(worker.service_store().unwrap());
+    let cp_id = worker
+        .scheduler
+        .cache()
+        .ready_by_prefix(&key)
+        .expect("restored checkpoint must be ready");
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp_id)
+            .unwrap()
+            .host_restore_ns()
+            .is_some(),
+        "peer-GPU fetch still populates restore-cost hint for eviction"
+    );
+    assert_eq!(
+        worker.scheduler.host_resident_checkpoint_count(),
+        0,
+        "peer-GPU restore without confirmed host storage must not count as host-stored"
+    );
+
+    // Finish the request so the server can enter warm_index sleep cleanly.
+    generation.admission.try_recv().unwrap().unwrap();
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _ = worker.scheduler.finish(handle).unwrap();
+    worker.active.iter_mut().for_each(|slot| *slot = None);
+
+    let rep = worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            std::time::Duration::from_secs(5),
+            None,
+            Some(true),
+        )
+        .unwrap();
+    assert_eq!(
+        rep.warm_preserved_checkpoints, 0,
+        "warm_sleep_prefixes must remain zero when only a peer-GPU restore occurred and host publication remained deferred"
+    );
+}
+
+#[test]
+fn worker_balloon_shrink_skips_redundant_evacuation_scans_on_unrelated_decode_completions() {
+    struct MultiDecodeExecutor {
+        manifest: ExecutionManifest,
+        fence: u64,
+        slot: usize,
+        generation: i64,
+        pending: VecDeque<(usize, Fence)>,
+        consumed_tokens: i64,
+        generated_tokens: i64,
+        decode_steps_left: usize,
+        completed_decodes: usize,
+    }
+
+    impl MultiDecodeExecutor {
+        fn new(
+            config: &ModelConfig,
+            slot: usize,
+            generation: i64,
+            consumed_tokens: i64,
+            generated_tokens: i64,
+            decode_steps: usize,
+        ) -> Self {
+            Self {
+                manifest: crate::model::testing::manifest(config),
+                fence: 0,
+                slot,
+                generation,
+                pending: VecDeque::new(),
+                consumed_tokens,
+                generated_tokens,
+                decode_steps_left: decode_steps,
+                completed_decodes: 0,
+            }
+        }
+    }
+
+    impl RuntimeExecutor for MultiDecodeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.fence + 1))
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            self.pending.is_empty()
+        }
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            self.fence += 1;
+            let fence = Fence(self.fence);
+            self.pending.push_back((graph, fence));
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            let Some((graph, fence)) = self.pending.pop_front() else {
+                return Ok(None);
+            };
+            let kind = self.manifest.graphs[graph].kind;
+            let mut records = vec![CompletionRecord::default(); self.manifest.max_active];
+            let finished = if matches!(kind, GraphKind::Decode) {
+                self.completed_decodes += 1;
+                self.consumed_tokens += 1;
+                self.generated_tokens += 1;
+                if self.decode_steps_left > 1 {
+                    self.decode_steps_left -= 1;
+                    false
+                } else {
+                    self.decode_steps_left = 0;
+                    true
+                }
+            } else {
+                self.generated_tokens = 1;
+                false
+            };
+            records[self.slot] = CompletionRecord {
+                generation: self.generation,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: self.consumed_tokens,
+                generated_tokens: self.generated_tokens,
+                token_id: if finished { 2 } else { 42 },
+                status: 1,
+                ..Default::default()
+            };
+            Ok(Some(crate::execution::FrameCompletion {
+                graph_index: graph,
+                fence,
+                timing: Default::default(),
+                records: records.into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+            }))
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            _priority: crate::offload::OffloadPriority,
+            _required_fence: Fence,
+        ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+            Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.snapshots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+
+    // Create an idle checkpoint wholly in lower page 0, outside the target hole [4..8).
+    let idle_req = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![55; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _ = worker.scheduler.finish(idle_req).unwrap();
+
+    // Hold pages [1..4) temporarily so the active request allocates page 4 inside [4..8),
+    // then abort the temporary holder so pages [1..4) become free destinations below the hole.
+    let temp_req = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![66; 64 * 3],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+
+    // Admit an active request that holds a page inside [4..8) while free destinations exist below 4.
+    let (incoming, mut generation) = fixture.incoming(vec![77; 50], 7);
+    worker.pending.push_back(incoming);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    generation.admission.try_recv().unwrap().unwrap();
+    worker.scheduler.cancel(temp_req).unwrap();
+    let active_req = worker.active.iter().flatten().next().unwrap().request;
+
+    // Drive prefill so the active request is mid-decode holding page 4 in [4..8).
+    while let Some(plan) = worker.scheduler.plan() {
+        if matches!(plan.kind, GraphKind::Decode) {
+            break;
+        }
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let frame = completion(&worker, &plan, fence.0, tok);
+        worker.complete(plan.kind, frame).unwrap();
+    }
+    let live = worker.scheduler.request(active_req).unwrap();
+    let mut exec = MultiDecodeExecutor::new(
+        &fixture.config,
+        active_req.slot as usize,
+        active_req.generation as i64,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        6,
+    );
+    exec.fence = f;
+
+    let scans_before = worker.scheduler.balloon_evacuation_scans();
+    let outcome = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(outcome.active_device_pages, 4);
+    assert!(
+        exec.completed_decodes >= 5,
+        "expected active request to run multiple decode steps during shrink, ran {}",
+        exec.completed_decodes
+    );
+    let scans_during_shrink = worker.scheduler.balloon_evacuation_scans() - scans_before;
+    assert!(
+        scans_during_shrink <= 2,
+        "unrelated decode completions rescanned idle checkpoints ({scans_during_shrink} scans across {} decode steps)",
+        exec.completed_decodes
+    );
+}
+
+#[test]
+fn worker_balloon_shrink_does_not_attribute_unrelated_pending_promotion_to_migrated_pages() {
+    struct PendingPromotionExecutor {
+        manifest: ExecutionManifest,
+        fence: u64,
+        pending_polls: usize,
+    }
+
+    impl RuntimeExecutor for PendingPromotionExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.fence + 1))
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            true
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            self.fence += 1;
+            Ok(Some(Fence(self.fence)))
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            _priority: crate::offload::OffloadPriority,
+            _required_fence: Fence,
+        ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+            Ok(crate::execution::kv_migration::KvMigrationStart::Pending)
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+        fn poll_kv_migration(
+            &mut self,
+        ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+            if self.pending_polls > 0 {
+                self.pending_polls -= 1;
+                if self.pending_polls == 0 {
+                    return Ok(Some(crate::execution::kv_migration::KvMigrationOutcome {
+                        result: Ok(()),
+                        drained: true,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sleep_state().set_geometry(
+        crate::execution::SleepController::cache_capacity_geometry(controller.as_ref()),
+    );
+
+    // Create a checkpoint on lower device pages [0..2), demote it to host-VMM [8..12), then
+    // start an unrelated pending host-to-device promotion back into retained pages [0..4) before
+    // shrinking the already-free upper interval [4..8).
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![33; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let cp = worker.scheduler.finish(h).unwrap().unwrap();
+    let demote = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(2, None)
+        .unwrap()
+        .expect("checkpoint pages must demote to host tier");
+    let demoted = worker
+        .scheduler
+        .commit_device_demotion_batch_lenient(demote)
+        .unwrap();
+    assert!(demoted > 0);
+
+    let promo = worker
+        .scheduler
+        .begin_device_promotion(cp, 2)
+        .unwrap()
+        .expect("host-resident checkpoint must be promotable back into retained device pages");
+    let promo_pages = promo.pairs.len();
+    assert!(promo_pages > 0);
+    assert!(
+        promo.pairs.iter().all(|(_, dst)| dst.0 < 4),
+        "promotion destinations must lie in retained pages [0..4)"
+    );
+    worker.kv_migration = Some(InFlightKvMigration::Promotion {
+        batch: promo,
+        hit_leaf: cp,
+    });
+
+    let mut exec = PendingPromotionExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        fence: f,
+        pending_polls: 2,
+    };
+    let outcome = worker
+        .handle_balloon(
+            &mut exec,
+            CacheCapacityTarget::TargetPages(4),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(outcome.active_device_pages, 4);
+    assert_eq!(
+        outcome.migrated_pages, 0,
+        "unrelated host-to-device promotion completing during shrink must not be credited to resize migrated_pages"
+    );
+    assert!(worker.kv_migration.is_none());
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .page_chain(cp)
+            .unwrap()
+            .iter()
+            .all(|p| p.0 < 4),
+        "unrelated promotion must still commit cleanly onto retained device pages"
+    );
+}
+
+#[test]
+fn worker_warm_index_sleep_respects_live_host_store_residency_for_present_and_silent_evictions() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+
+    // Simulate a multi-host pool-only store whose local tier is absent: `store()` returns
+    // `StoreOutcome::Present` after announcing the GPU holding, while `has_confirmed_host_copy`
+    // truthfully reports `Some(false)`.
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.live_host_copies = Some(std::collections::HashSet::new());
+    store.store_outcomes = VecDeque::from([
+        flare_selene::StoreOutcome::Present,
+        flare_selene::StoreOutcome::Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    // Checkpoint 1 receives `StoreOutcome::Present` with no live local host copy.
+    let mut f = 1u64;
+    let h1 = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![92; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _cp1 = worker.scheduler.finish(h1).unwrap().unwrap();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        worker.scheduler.host_resident_checkpoint_count(),
+        0,
+        "pool-only Present without a live local host copy must not set host_stored"
+    );
+
+    // Checkpoint 2 is stored into local host DRAM and then silently evicted without bumping
+    // client eviction counters (live_host_copies becomes empty before warm_index sleep).
+    let h2 = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![93; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let cp2 = worker.scheduler.finish(h2).unwrap().unwrap();
+    let key2 = worker.scheduler.cache().checkpoint(cp2).unwrap().prefix();
+    fake_store(&mut worker)
+        .live_host_copies
+        .as_mut()
+        .unwrap()
+        .insert(key2);
+    assert!(worker.service_store().unwrap());
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: cp2,
+            key: key2,
+            result: Ok(1 << 20),
+        });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.scheduler.host_resident_checkpoint_count(), 1);
+
+    // Silent host eviction removes `key2` from live host copies without incrementing counters.
+    fake_store(&mut worker)
+        .live_host_copies
+        .as_mut()
+        .unwrap()
+        .remove(&key2);
+    let rep = worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            std::time::Duration::from_secs(5),
+            None,
+            Some(true),
+        )
+        .unwrap();
+    assert_eq!(
+        rep.warm_preserved_checkpoints, 0,
+        "warm_sleep_prefixes must exclude both pool-only Present and silently evicted host copies"
+    );
+}
+
+mod progressive_promotion {
+    use super::*;
+    use crate::execution::{
+        DEFAULT_PROGRESSIVE_CHUNK_BYTES, ProgressivePromotionStatus, PromotionStepOutcome,
+        SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeMode, WakeOutcome,
+    };
+
+    struct ProgressiveMockExecutor {
+        manifest: ExecutionManifest,
+        multi_host: bool,
+        outstanding: usize,
+        sync_calls: AtomicUsize,
+    }
+
+    impl RuntimeExecutor for ProgressiveMockExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(
+            &self,
+            _graph: usize,
+            _requires_empty_queue: bool,
+            _blocks_following: bool,
+        ) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _requires_empty_queue: bool,
+            _blocks_following: bool,
+        ) -> Result<Option<crate::cache::Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.outstanding
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            self.multi_host
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn synchronize_idle(&self) -> Result<()> {
+            self.sync_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    struct MockProgressiveController {
+        status: Mutex<SleepStatus>,
+        progressive: Mutex<ProgressivePromotionStatus>,
+        host_vmm_chunk_bytes_seen: Mutex<Option<usize>>,
+        wake_mode_seen: Mutex<Option<WakeMode>>,
+        fail_next_promote_oom: AtomicBool,
+        fail_next_promote_fatal: AtomicBool,
+        promote_calls: AtomicUsize,
+    }
+
+    impl MockProgressiveController {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                status: Mutex::new(SleepStatus::default()),
+                progressive: Mutex::new(ProgressivePromotionStatus::default()),
+                host_vmm_chunk_bytes_seen: Mutex::new(None),
+                wake_mode_seen: Mutex::new(None),
+                fail_next_promote_oom: AtomicBool::new(false),
+                fail_next_promote_fatal: AtomicBool::new(false),
+                promote_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl SleepController for MockProgressiveController {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn validate_with_backing(
+            &self,
+            level: SleepLevel,
+            host_vmm_chunk_bytes: Option<usize>,
+        ) -> Result<()> {
+            if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+                crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
+            }
+            self.validate(level)
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 64 * 1024 * 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 64 * 1024 * 1024,
+                warm_sleep_prefixes: 0,
+            };
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 64 * 1024 * 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 64 * 1024 * 1024,
+            })
+        }
+        fn sleep_with_host_vmm(
+            &self,
+            level: SleepLevel,
+            chunk_bytes: usize,
+        ) -> Result<SleepOutcome> {
+            *self.host_vmm_chunk_bytes_seen.lock().unwrap() = Some(chunk_bytes);
+            self.sleep(level)
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            *self.status.lock().unwrap() = SleepStatus::default();
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 64 * 1024 * 1024,
+            })
+        }
+        fn wake_with_mode(&self, mode: WakeMode) -> Result<WakeOutcome> {
+            *self.wake_mode_seen.lock().unwrap() = Some(mode);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            if matches!(mode, WakeMode::ProgressiveHostVmm { .. }) {
+                *self.progressive.lock().unwrap() = ProgressivePromotionStatus {
+                    active: true,
+                    total_chunks: 3,
+                    device_chunks: 0,
+                    host_chunks: 3,
+                    total_bytes: 3 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                    device_bytes: 0,
+                    host_bytes: 3 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                };
+                Ok(WakeOutcome { restored_bytes: 0 })
+            } else {
+                self.wake()
+            }
+        }
+        fn progressive_status(&self) -> ProgressivePromotionStatus {
+            *self.progressive.lock().unwrap()
+        }
+        fn promote_budget_bytes(&self, budget_bytes_per_rank: usize) -> Result<PromotionStepOutcome> {
+            self.promote_calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                budget_bytes_per_rank,
+                crate::execution::DEFAULT_IDLE_PROMOTION_BUDGET_BYTES
+            );
+            if self.fail_next_promote_fatal.swap(false, Ordering::AcqRel) {
+                return Err(Error::execution(
+                    ExecutionError::Worker,
+                    "simulated fatal promotion poison",
+                ));
+            }
+            if self.fail_next_promote_oom.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "simulated transient VRAM OOM during chunk promotion",
+                ));
+            }
+            let mut st = self.progressive.lock().unwrap();
+            if st.host_chunks == 0 {
+                st.active = false;
+                return Ok(PromotionStepOutcome {
+                    promoted_chunks: 0,
+                    promoted_bytes: 0,
+                    remaining_chunks: 0,
+                    remaining_bytes: 0,
+                    complete: true,
+                });
+            }
+            let step = DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64;
+            st.host_chunks -= 1;
+            st.device_chunks += 1;
+            st.host_bytes = st.host_bytes.saturating_sub(step);
+            st.device_bytes = st.device_bytes.saturating_add(step);
+            st.active = st.host_chunks > 0;
+            Ok(PromotionStepOutcome {
+                promoted_chunks: 1,
+                promoted_bytes: step,
+                remaining_chunks: st.host_chunks,
+                remaining_bytes: st.host_bytes,
+                complete: st.host_chunks == 0,
+            })
+        }
+    }
+
+    fn executor(fixture: &Fixture) -> ProgressiveMockExecutor {
+        ProgressiveMockExecutor {
+            manifest: crate::model::testing::manifest(&fixture.config),
+            multi_host: false,
+            outstanding: 0,
+            sync_calls: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn promotion_waits_for_cancelled_image_work_and_outstanding_frames() {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let controller = MockProgressiveController::new();
+        controller
+            .wake_with_mode(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+            })
+            .unwrap();
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        worker.set_progressive_status(controller.progressive_status());
+        worker.progressive_promotion_active = true;
+        let mut exec = executor(&fixture);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let undrained = Arc::new(AtomicBool::new(false));
+        worker.image_preparation = Some(ImagePreparation {
+            sender: None,
+            receiver: Some(result_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            undrained: undrained.clone(),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        worker.scheduler.cancel(handle).unwrap();
+        worker.clear_active_slot(0).unwrap();
+        assert!(worker.active[0].is_none());
+        assert_eq!(worker.preparing_image, Some(handle));
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        result_tx
+            .send((
+                handle,
+                Err(Error::execution(ExecutionError::Drain, "undrained image stream")),
+            ))
+            .unwrap();
+        assert!(worker.complete_image_preparation().unwrap());
+        assert!(worker.preparing_image.is_none());
+        assert!(worker.has_undrained_image_preparation());
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        undrained.store(false, Ordering::Release);
+        exec.outstanding = 1;
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), 0);
+
+        exec.outstanding = 0;
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.active_progressive_status().unwrap().host_chunks, 2);
+    }
+
+    #[test]
+    fn sleep_status_snapshot_excludes_promotion_during_sleep_and_publishes_wake_together() {
+        let fixture = Fixture::new();
+        let (runtime, receiver) = group_runtime(&fixture, 1);
+        let controller = MockProgressiveController::new();
+        let mut worker = fixture.worker(receiver);
+        worker.sleep_state = runtime.sleep_state.clone();
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        let mut exec = executor(&fixture);
+        let sleep = |worker: &mut Worker<'_>, exec: &mut ProgressiveMockExecutor| {
+            worker
+                .handle_sleep(
+                    exec,
+                    SleepLevel::Level1,
+                    std::time::Duration::from_secs(5),
+                    Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+                    None,
+                )
+                .unwrap();
+        };
+        sleep(&mut worker, &mut exec);
+        let asleep = controller.status();
+        assert!(asleep.is_sleeping);
+        assert_eq!(runtime.sleep_status_snapshot(), (asleep, None));
+
+        worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        let awake = SleepStatus::default();
+        let promotion = controller.progressive_status();
+        assert!(promotion.active);
+        assert_eq!(runtime.sleep_status_snapshot(), (awake, Some(promotion)));
+        assert_eq!(runtime.progressive_promotion_status(), Some(promotion));
+        sleep(&mut worker, &mut exec);
+        assert_eq!(runtime.sleep_status_snapshot(), (asleep, None));
+        assert_eq!(
+            runtime.sleep_state.lock().unwrap().progressive,
+            ProgressivePromotionStatus::default()
+        );
+
+        // Even a stale promotion record must be hidden while the model is asleep.
+        worker.set_progressive_status(promotion);
+        assert_eq!(runtime.sleep_status_snapshot(), (asleep, None));
+        assert_eq!(runtime.progressive_promotion_status(), None);
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..1024 {
+                    let pair = runtime.sleep_status_snapshot();
+                    assert!(pair == (asleep, None) || pair == (awake, Some(promotion)), "{pair:?}");
+                }
+            });
+            start.wait();
+            for _ in 0..512 {
+                worker.set_sleep_and_progressive_status(awake, promotion);
+                worker.set_sleep_and_progressive_status(asleep, Default::default());
+            }
+        });
+    }
+
+    #[test]
+    fn worker_progressive_host_vmm_sleep_wake_and_idle_promotion_lifecycle() {
+        let fixture = Fixture::new();
+        let (_sender, receiver) = mpsc::channel();
+        let controller = MockProgressiveController::new();
+        let health = AtomicBool::new(true);
+        let mut worker = fixture.worker(receiver);
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        worker.attach_health(&health);
+        let mut multi_host_exec = executor(&fixture);
+        multi_host_exec.multi_host = true;
+        // Multi-host must reject both backing=host_vmm sleep and mode=progressive wake.
+        assert!(matches!(
+            worker.handle_sleep(
+                &mut multi_host_exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+                None,
+            ),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            worker.handle_wake(
+                &mut multi_host_exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            ),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+
+        let mut exec = executor(&fixture);
+
+        // 1. Sleep with Host-VMM backing -> invokes sleep_with_host_vmm with exact chunk_bytes.
+        let sleep_report = worker
+            .handle_sleep(
+                &mut exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(8 * 1024 * 1024),
+                None,
+            )
+            .unwrap();
+        assert_eq!(sleep_report.level, 1);
+        assert_eq!(
+            *controller.host_vmm_chunk_bytes_seen.lock().unwrap(),
+            Some(8 * 1024 * 1024)
+        );
+        assert!(!worker.sleep_state.lock().unwrap().progressive.active);
+
+        // The worker publishes the controller's active promotion on wake.
+        let wake_report = worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *controller.wake_mode_seen.lock().unwrap(),
+            Some(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: 8 * 1024 * 1024,
+            })
+        );
+        let prog = wake_report.progressive.expect("progressive status must be active");
+        assert!(prog.active);
+        assert_eq!(prog.host_chunks, 3);
+        assert_eq!(worker.active_progressive_status().unwrap().host_chunks, 3);
+
+        // 3. First idle promotion step promotes chunk 1 of 3.
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        let progress = worker.active_progressive_status().unwrap();
+        assert_eq!(progress.host_chunks, 2);
+        assert_eq!(progress.device_chunks, 1);
+
+        // 4. Transient VRAM OOM backs off cleanly without poisoning or killing worker health.
+        controller.fail_next_promote_oom.store(true, Ordering::Release);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(health.load(Ordering::Acquire));
+        assert!(worker.progressive_promotion_active);
+        assert!(worker.promotion_retry_after.is_some());
+        // During backoff window, promote is skipped cleanly.
+        let calls_before = controller.promote_calls.load(Ordering::Relaxed);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), calls_before);
+
+        assert_eq!(worker.promotion_oom_failures, 1);
+        // Clear backoff and promote remaining 2 chunks to completion (progress resets failure count).
+        worker.promotion_retry_after = None;
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(worker.promotion_oom_failures, 0);
+        assert_eq!(worker.active_progressive_status().unwrap().host_chunks, 1);
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(!worker.progressive_promotion_active);
+        let completed = worker.sleep_state.lock().unwrap().progressive;
+        assert!(!completed.active);
+        assert_eq!(completed.device_chunks, 3);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+
+        // 4b. Persistent no-progress VRAM OOM applies exponential backoff and halts on the
+        // PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES-th failure without poisoning worker health.
+        worker
+            .handle_sleep(
+                &mut exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+                None,
+            )
+            .unwrap();
+        worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        assert!(worker.progressive_promotion_active);
+        let mut prev_delay = std::time::Duration::ZERO;
+        for attempt in 1..PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES {
+            worker.promotion_retry_after = None;
+            controller.fail_next_promote_oom.store(true, Ordering::Release);
+            let before = std::time::Instant::now();
+            assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+            assert_eq!(worker.promotion_oom_failures, attempt);
+            assert!(worker.progressive_promotion_active);
+            assert!(health.load(Ordering::Acquire));
+            let deadline = worker.promotion_retry_after.expect("backoff deadline set");
+            let observed = deadline.saturating_duration_since(before);
+            assert!(
+                observed >= prev_delay,
+                "backoff must be non-decreasing on attempt {attempt}: {observed:?} < {prev_delay:?}"
+            );
+            prev_delay = observed;
+        }
+        // 6th consecutive no-progress failure halts background retries cleanly while serving stays healthy.
+        worker.promotion_retry_after = None;
+        controller.fail_next_promote_oom.store(true, Ordering::Release);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(!worker.progressive_promotion_active);
+        assert!(worker.promotion_retry_after.is_none());
+        let halted = worker
+            .active_progressive_status()
+            .expect("halted promotion with remaining host chunks must remain visible");
+        assert!(!halted.active);
+        assert!(halted.host_chunks > 0);
+        assert!(halted.host_bytes > 0);
+        assert!(health.load(Ordering::Acquire));
+        let calls_at_halt = controller.promote_calls.load(Ordering::Relaxed);
+        assert!(!worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert_eq!(controller.promote_calls.load(Ordering::Relaxed), calls_at_halt);
+
+        // 4b. Calling progressive wake while awake re-arms halted promotion and resets the OOM counter.
+        let resumed_report = worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        assert_eq!(resumed_report.restored_bytes, 0);
+        let resumed = resumed_report
+            .progressive
+            .expect("re-armed progressive status must be reported");
+        assert!(resumed.active);
+        assert_eq!(resumed.host_chunks, halted.host_chunks);
+        assert!(worker.progressive_promotion_active);
+        assert_eq!(worker.promotion_oom_failures, 0);
+        assert!(worker.maybe_step_progressive_promotion(&mut exec).unwrap());
+        assert!(controller.promote_calls.load(Ordering::Relaxed) > calls_at_halt);
+
+        // 5. Fatal ExecutionError during promotion fails closed and clears worker_health.
+        worker
+            .handle_sleep(
+                &mut exec,
+                SleepLevel::Level1,
+                std::time::Duration::from_secs(5),
+                Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+                None,
+            )
+            .unwrap();
+        worker
+            .handle_wake(
+                &mut exec,
+                WakeMode::ProgressiveHostVmm {
+                    upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+                },
+            )
+            .unwrap();
+        controller.fail_next_promote_fatal.store(true, Ordering::Release);
+        let err = worker.maybe_step_progressive_promotion(&mut exec).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "expected fatal ExecutionError, got {err:?}");
+        assert!(!health.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn progressive_promotion_oom_backoff_schedule_is_exponential_and_bounded() {
+    assert_eq!(progressive_promotion_oom_backoff(0), None);
+    for (idx, secs) in [1u64, 2, 4, 8, 16].into_iter().enumerate() {
+        assert_eq!(
+            progressive_promotion_oom_backoff((idx + 1) as u32),
+            Some(std::time::Duration::from_secs(secs))
+        );
+    }
+    assert_eq!(
+        progressive_promotion_oom_backoff(PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES),
+        None
+    );
+    assert_eq!(
+        progressive_promotion_oom_backoff(PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES + 1),
+        None
+    );
+}
+
+#[tokio::test]
+async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
+    use super::super::HttpState;
+    use crate::execution::{
+        DEFAULT_PROGRESSIVE_CHUNK_BYTES, ProgressivePromotionStatus, SleepController, SleepLevel,
+        SleepOutcome, SleepStatus, WakeMode, WakeOutcome,
+    };
+    use tokio::sync::Semaphore;
+
+    struct MockHttpProgressiveSleep {
+        status: Mutex<SleepStatus>,
+        level1_host_vmm: Mutex<Option<bool>>,
+        progressive: Mutex<ProgressivePromotionStatus>,
+        seen_chunk_bytes: Mutex<Option<usize>>,
+        seen_wake_mode: Mutex<Option<WakeMode>>,
+    }
+
+    impl SleepController for MockHttpProgressiveSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn validate_with_backing(
+            &self,
+            level: SleepLevel,
+            host_vmm_chunk_bytes: Option<usize>,
+        ) -> Result<()> {
+            if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+                crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
+            }
+            let st = *self.status.lock().unwrap();
+            if st.is_sleeping
+                && st.level == Some(1)
+                && level == SleepLevel::Level1
+                && *self.level1_host_vmm.lock().unwrap() != Some(host_vmm_chunk_bytes.is_some())
+            {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "server is already sleeping at level 1 with a different backing; wake before changing level-1 backing",
+                ));
+            }
+            self.validate(level)
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            let outcome = SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 32 * 1024 * 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 32 * 1024 * 1024,
+            };
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: outcome.reclaimed_bytes,
+                kept_mapped_bytes: outcome.kept_mapped_bytes,
+                host_backup_bytes: outcome.host_backup_bytes,
+                warm_sleep_prefixes: 0,
+            };
+            *self.level1_host_vmm.lock().unwrap() = (level == SleepLevel::Level1).then_some(false);
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(outcome)
+        }
+        fn sleep_with_host_vmm(
+            &self,
+            level: SleepLevel,
+            chunk_bytes: usize,
+        ) -> Result<SleepOutcome> {
+            *self.seen_chunk_bytes.lock().unwrap() = Some(chunk_bytes);
+            let outcome = self.sleep(level)?;
+            *self.level1_host_vmm.lock().unwrap() = Some(true);
+            Ok(outcome)
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            *self.status.lock().unwrap() = SleepStatus::default();
+            *self.level1_host_vmm.lock().unwrap() = None;
+            *self.progressive.lock().unwrap() = ProgressivePromotionStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 32 * 1024 * 1024,
+            })
+        }
+        fn wake_with_mode(&self, mode: WakeMode) -> Result<WakeOutcome> {
+            *self.seen_wake_mode.lock().unwrap() = Some(mode);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            *self.level1_host_vmm.lock().unwrap() = None;
+            if matches!(mode, WakeMode::ProgressiveHostVmm { .. }) {
+                *self.progressive.lock().unwrap() = ProgressivePromotionStatus {
+                    active: true,
+                    total_chunks: 2,
+                    device_chunks: 0,
+                    host_chunks: 2,
+                    total_bytes: 2 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                    device_bytes: 0,
+                    host_bytes: 2 * DEFAULT_PROGRESSIVE_CHUNK_BYTES as u64,
+                };
+                Ok(WakeOutcome { restored_bytes: 0 })
+            } else {
+                self.wake()
+            }
+        }
+        fn progressive_status(&self) -> ProgressivePromotionStatus {
+            *self.progressive.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mock = Arc::new(MockHttpProgressiveSleep {
+        status: Mutex::new(SleepStatus::default()),
+        level1_host_vmm: Mutex::new(None),
+        progressive: Mutex::new(ProgressivePromotionStatus::default()),
+        seen_chunk_bytes: Mutex::new(None),
+        seen_wake_mode: Mutex::new(None),
+    });
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel::<AdminCommand>(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
+    let ctrl_worker: Arc<dyn SleepController> = mock.clone();
+    let state_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(cmd) = admin_rx.recv() {
+            match cmd {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                }
+                AdminCommand::HasReadyPrefix { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                AdminCommand::PoolScopeInfo(reply) => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Feature,
+                        "pool scope info not configured in progressive test fixture",
+                    )));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    host_vmm_chunk_bytes,
+                    reply,
+                    ..
+                } => {
+                    let result = match host_vmm_chunk_bytes {
+                        Some(cb) => ctrl_worker.sleep_with_host_vmm(level, cb),
+                        None => ctrl_worker.sleep(level),
+                    }
+                    .map(|outcome| {
+                        *state_worker.lock().unwrap() = SleepRuntimeState {
+                            sleep: ctrl_worker.status(),
+                            progressive: ProgressivePromotionStatus::default(),
+                            ..Default::default()
+                        };
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "KV cache resizing unsupported in mock")));
+                }
+                AdminCommand::SyncCacheCapacity(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::Wake { mode, reply } => {
+                    let result = ctrl_worker.wake_with_mode(mode).map(|outcome| {
+                        let prog = ctrl_worker.progressive_status();
+                        *state_worker.lock().unwrap() = SleepRuntimeState {
+                            sleep: ctrl_worker.status(),
+                            progressive: prog,
+                            ..Default::default()
+                        };
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                            warm_preserved_checkpoints: 0,
+                            progressive: prog.active.then_some(prog),
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state: sleep_state.clone(),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+        has_grammar_delivery: false,
+    });
+    model.attach_sleep_controller(mock.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: super::super::ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        allowed_origins: Vec::new(),
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
+        continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+        served_names: Vec::new(),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        in_flight_wake: Mutex::new(None),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        prefill_pool: std::sync::OnceLock::new(),
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str, path: &'static str, body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // Invalid backing/mode combinations return HTTP 400.
+    let (code, _) = send("POST", "/v1/sleep", r#"{"level":2,"backing":"host_vmm"}"#).await;
+    assert_eq!(code, 400);
+    let (code, _) = send("POST", "/v1/sleep", r#"{"level":1,"backing":"host_vmm","chunk_bytes":0}"#).await;
+    assert_eq!(code, 400);
+    let (code, _) = send("POST", "/v1/wake_up", r#"{"mode":"progressive","upgrade_chunk_bytes":0}"#).await;
+    assert_eq!(code, 400);
+
+    // 1. Default GET /v1/sleep omits "progressive" when inactive.
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert!(v.get("progressive").is_none(), "{v}");
+
+    // 2. POST /v1/sleep with backing=host_vmm dispatches chunk_bytes.
+    let (code, v) = send(
+        "POST",
+        "/v1/sleep",
+        r#"{"level":1,"backing":"host_vmm","chunk_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(*mock.seen_chunk_bytes.lock().unwrap(), Some(8_388_608));
+
+    // 2b. Mismatched level-1 backing re-sleep returns HTTP 409 Conflict; matching re-sleep is idempotent.
+    let (code, v) = send("POST", "/v1/sleep", r#"{"level":1,"backing":"host_ram"}"#).await;
+    assert_eq!(code, 409, "mismatched L1 backing must return 409 Conflict: {v}");
+    let (code, v) = send(
+        "POST",
+        "/v1/sleep",
+        r#"{"level":1,"backing":"host_vmm","chunk_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "matching L1 backing re-sleep must stay idempotent: {v}");
+
+    // 3. POST /v1/wake_up with mode=progressive returns active progressive payload.
+    let (code, v) = send(
+        "POST",
+        "/v1/wake_up",
+        r#"{"mode":"progressive","upgrade_chunk_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["progressive"]["active"], true);
+    assert_eq!(v["progressive"]["host_chunks"], 2);
+    assert_eq!(
+        *mock.seen_wake_mode.lock().unwrap(),
+        Some(WakeMode::ProgressiveHostVmm {
+            upgrade_chunk_bytes: 8_388_608,
+        })
+    );
+
+    // 4. GET /v1/sleep exposes "progressive" while active, keeps it visible with active=false
+    // when halted with remaining host chunks, and omits it once completed (host_chunks == 0).
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["progressive"]["active"], true);
+    assert_eq!(v["progressive"]["host_chunks"], 2);
+
+    sleep_state.lock().unwrap().progressive.active = false;
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["progressive"]["active"], false, "{v}");
+    assert_eq!(v["progressive"]["host_chunks"], 2, "{v}");
+    assert!(v["progressive"]["host_bytes"].as_u64().unwrap_or(0) > 0, "{v}");
+
+    sleep_state.lock().unwrap().progressive = ProgressivePromotionStatus::default();
+    let (code, v) = send("GET", "/v1/sleep", "").await;
+    assert_eq!(code, 200, "{v}");
+    assert!(v.get("progressive").is_none(), "{v}");
+
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    drop(model);
+    worker_handle.join().unwrap();
+}
+
+#[test]
+fn capacity_block_wakes_when_only_image_slot_availability_changes() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (mut incoming, _generation) = image_request(&fixture, vec![0; 70]);
+    assert_eq!(worker.scheduler.free_image_slot_count(), 1);
+    let saved_resources = AdmissionResources {
+        free_image_slots: worker.scheduler.free_image_slot_count() - 1,
+        ..AdmissionResources::snapshot(&worker.scheduler)
+    };
+    incoming.blocked = Some(AdmissionBlock::Capacity(saved_resources));
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert!(worker.pending.is_empty());
+}
+
+#[test]
+fn image_slot_pressure_does_not_repeat_host_store_lookups() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, first_generation) = image_request(&fixture, vec![0; 30]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert!(!worker.scheduler.has_available_image_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, waiting_generation) = image_request(&fixture, vec![0; 30]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    let lookups_after_first = fake_store(&mut worker).lookup_calls;
+    assert!(lookups_after_first > 0);
+    let host_lookups_after_first = worker.scheduler.stats().host_lookups;
+    let cache_lookups_after_first = worker.scheduler.stats().cache_lookups;
+    assert!(host_lookups_after_first > 0);
+    assert!(cache_lookups_after_first > 0);
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_image_slot());
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_first);
+    assert_eq!(
+        worker.scheduler.stats().host_lookups,
+        host_lookups_after_first
+    );
+    assert_eq!(
+        worker.scheduler.stats().cache_lookups,
+        cache_lookups_after_first
+    );
+
+    first_generation.cancelled.store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(
+        fake_store(&mut worker).lookup_calls,
+        lookups_after_first + 1
+    );
+    assert_eq!(
+        worker.scheduler.stats().host_lookups,
+        host_lookups_after_first + 1
+    );
+    assert_eq!(
+        worker.scheduler.stats().cache_lookups,
+        cache_lookups_after_first + 1
+    );
+    assert!(!worker.scheduler.has_available_image_slot());
+    drop(waiting_generation);
+}
+
+fn image_slot_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 64,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend =
+        serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
+            "../../../tests/support/contracts/qwen38.json"
+        ))
+        .unwrap()
+        .frontend;
+    fixture
+}
+
+fn image_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation) {
+    let (mut incoming, generation) = fixture.incoming(tokens, 2);
+    incoming.prompt.conditioned_inputs = vec![described_image(10..26, 0..16)];
+    (incoming, generation)
+}
+
+fn full_prompt_hit(fixture: &Fixture, tokens: &[u32]) -> flare_selene::HostHit {
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(tokens, &[]).unwrap();
+    host_hit(&history, tokens.len() as u64)
+}
+
+#[test]
+fn queued_vision_request_readmits_when_checkpoint_publications_change() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    assert!(!worker.scheduler.has_available_image_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_image_slot());
+    let lookups_before = fake_store(&mut worker).lookup_calls;
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+
+    unpinned_checkpoint(&mut worker, 0, 70);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications + 1);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Restore);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}
+
+#[test]
+fn queued_vision_request_readmits_when_its_pool_lookup_resolves() {
+    use flare_selene::pool::{Answer, LookupState};
+    use std::time::{Duration, Instant};
+
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+    assert!(matches!(
+        worker.pending[0].pool_lookup.as_ref().unwrap().state(),
+        LookupState::Pending
+    ));
+
+    fake_store(&mut worker).pool_hit = Some(full_prompt_hit(&fixture, &[0; 70]));
+    worker.pending[0]
+        .pool_lookup
+        .as_ref()
+        .unwrap()
+        .set_state(LookupState::Ready(Arc::new(Answer { candidates: vec![] })));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}
+
+fn assert_queued_vision_request_readmits_after(
+    complete: impl FnOnce(&mut Worker<'_>, crate::cache::CheckpointId),
+) {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let stored_checkpoint = unpinned_checkpoint(&mut worker, 9, 70);
+    worker.scheduler.pin_checkpoint(stored_checkpoint).unwrap();
+    let publications = worker.scheduler.snapshot_publications();
+
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    fake_store(&mut worker).hit = Some(full_prompt_hit(&fixture, &[0; 70]));
+    complete(&mut worker, stored_checkpoint);
+    worker.service_store().unwrap();
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].blocked.is_none());
+    assert!(worker.pending[0].image_slot_required.is_none());
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+}
+
+#[test]
+fn queued_vision_request_readmits_after_a_successful_store_completion() {
+    assert_queued_vision_request_readmits_after(|worker, checkpoint| {
+        complete_store(worker, checkpoint, true);
+    });
+}
+
+#[test]
+fn queued_vision_request_readmits_after_a_successful_handoff_store() {
+    assert_queued_vision_request_readmits_after(|worker, checkpoint| {
+        let key = worker
+            .scheduler
+            .cache()
+            .checkpoint(checkpoint)
+            .unwrap()
+            .prefix();
+        fake_store(worker)
+            .events
+            .push_back(flare_selene::StoreEvent::HandoffStored {
+                checkpoint,
+                key,
+                result: Ok(1),
+            });
+    });
 }

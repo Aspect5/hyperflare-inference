@@ -949,6 +949,56 @@ fn three_rank_pipelined_execution_and_coordinated_drain_on_unix_and_tcp() {
 }
 
 #[test]
+fn delayed_ready_preserves_the_full_graph_window_and_queued_completion() {
+    let manifest = pipelined_manifest();
+    let local = MockControl::new();
+    let barrier = TimedBarrier::new(2);
+    local.state.lock().unwrap().commit_barrier = Some(barrier.clone());
+    let (mut coord, mut channels) = start_coordinator_with_raw_peers(manifest.clone(), local.clone(), 1);
+    let mut peer = channels.pop().unwrap();
+    let start = Instant::now();
+    let clock = Arc::new(Mutex::new(start));
+    coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(wait_channel_message(&mut peer).unwrap().0, PREPARE);
+    let step = TIMEOUT - Duration::from_secs(1);
+    *clock.lock().unwrap() += step;
+    assert!(coord.poll().unwrap().is_none());
+    let commit = thread::spawn(move || {
+        peer.send(READY, &identity(Fence(1), 0)).unwrap();
+        let (tag, bytes) = wait_channel_message(&mut peer).unwrap();
+        assert_eq!((tag, bytes.as_slice()), (COMMIT, identity(Fence(1), 0).as_slice()));
+        barrier.wait().unwrap();
+        peer
+    });
+    poll_until_submitted(&mut coord, &local, 1);
+    let mut peer = commit.join().unwrap();
+
+    // Reports arrive just inside each stall window, including the first one after COMMIT.
+    let limit = Instant::now() + Duration::from_secs(5);
+    for sequence in 1..=4 {
+        *clock.lock().unwrap() += step;
+        peer.send(DISK_PROGRESS, &progress_packet(Fence(1), 0, sequence)).unwrap();
+        while coord.pending[0].peer_results[0].progress_sequence < sequence {
+            assert!(Instant::now() < limit, "missing disk progress report {sequence}");
+            assert!(coord.poll().unwrap().is_none());
+        }
+    }
+    *clock.lock().unwrap() += step;
+    assert!(coord.poll().unwrap().is_none(), "the ceiling starts at COMMIT, not PREPARE");
+
+    // Both completions are available when rank zero polls past the ceiling.
+    local.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    let remote = default_completion(&manifest, Fence(1), 0, 200);
+    peer.send(COMPLETE, &completion_with_outputs(&remote)).unwrap();
+    *clock.lock().unwrap() = start + TIMEOUT * 6;
+    let frame = coord.poll().unwrap().unwrap();
+    assert_eq!(frame.fence, Fence(1));
+    assert_eq!(frame.timing.wall_ns, (TIMEOUT * 6).as_nanos() as u64);
+    assert!(close_released_idle_coordinator(&mut coord, peer).drained);
+}
+
+#[test]
 fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     let manifest = pipelined_manifest();
 
@@ -1080,6 +1130,91 @@ fn pipelined_commit_services_the_socket_without_a_local_fence_wake() {
     }
 }
 
+fn wait_for_offload_turn(gate: &Arc<CopyEngineGate>) {
+    gate.wait_offload_waiting(1, Duration::from_secs(5));
+    for _ in 0..64 {
+        if gate.should_yield_to_offload() {
+            break;
+        }
+        let _guard = gate.enter_peer_graph().unwrap();
+    }
+    assert!(gate.should_yield_to_offload());
+}
+
+#[test]
+fn early_ready_peer_survives_a_disk_renewed_head_while_another_peer_drains_for_offload() {
+    use crate::engram::{Binding, Index, Shared};
+
+    let manifest = pipelined_manifest();
+    let ranks = [MockControl::new(), MockControl::new(), MockControl::new()];
+    let barrier = TimedBarrier::new(ranks.len());
+    for rank in &ranks {
+        rank.state.lock().unwrap().commit_barrier = Some(barrier.clone());
+    }
+    let (mut coord, channels) = start_coordinator_with_raw_peers(manifest.clone(), ranks[0].clone(), 2);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    coord.watchdog_state.graph_clock.set(clock.clone()).unwrap();
+    let gate = Arc::new(CopyEngineGate::new());
+    let leases = [
+        PeerGraphLeases::default(),
+        PeerGraphLeases::new(Some(gate.clone()), vec![true; manifest.graphs.len()]),
+    ];
+    let mut peers = Vec::new();
+    for ((mut channel, mut leases), rank) in channels.into_iter().zip(leases).zip(&ranks[1..]) {
+        let mut engine = MockEngine::new(manifest.clone(), rank.clone());
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        engine.manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let watchdog = Arc::new(WatchdogState::for_ranks([engine.manifest()]));
+        watchdog.graph_clock.set(clock.clone()).unwrap();
+        let handle = thread::spawn(move || {
+            serve_rank_loop(&mut engine, &mut channel, &mut leases, &watchdog, TIMEOUT, None)
+        });
+        peers.push((stats, handle));
+    }
+
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    poll_until_submitted(&mut coord, &ranks[0], 1);
+    let offload_gate = gate.clone();
+    let offload = thread::spawn(move || {
+        let _guard = offload_gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+    });
+    wait_for_offload_turn(&gate);
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    ranks[2].wait_validated_and_parked(2);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !coord.pending[1].ready[0] {
+        assert!(Instant::now() < limit, "missing READY from the ungated peer");
+        assert!(coord.poll().unwrap().is_none());
+    }
+    // Each report confirms that the peer processed the clock tick with frame 1 in flight.
+    for sequence in 1..=5 {
+        *clock.lock().unwrap() += TIMEOUT / 3;
+        for (stats, _) in &peers {
+            stats.record_disk_progress(1);
+        }
+        while coord.pending[0].peer_results.iter().any(|p| p.progress_sequence < sequence) {
+            assert!(Instant::now() < limit, "missing disk progress report {sequence}");
+            assert!(coord.poll().unwrap().is_none());
+            thread::yield_now();
+        }
+        assert_eq!(coord.pending[1].ready, [true, false]);
+        assert!(!coord.pending[1].committed);
+    }
+    for fence in [Fence(1), Fence(2)] {
+        poll_until_submitted(&mut coord, &ranks[0], fence.0 as usize);
+        for rank in &ranks {
+            rank.complete_frame(default_completion(&manifest, fence, 0, 200));
+        }
+        assert_eq!(poll_until_some(&mut coord).fence, fence);
+    }
+    offload.join().unwrap();
+    assert!(coord.close().drained);
+    for (_, peer) in peers {
+        peer.join().unwrap().unwrap();
+    }
+}
+
 #[test]
 fn peer_ready_pending_drains_offload_copy_gate_before_acknowledging_frame_two() {
     for pair in [crate::execution::rank_stream::test_pair, crate::execution::rank_stream::test_tcp_pair] {
@@ -1131,14 +1266,7 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
         *offload_flag.0.lock().unwrap() = true;
         offload_flag.1.notify_all();
     });
-    gate.wait_offload_waiting(1, Duration::from_secs(5));
-    for _ in 0..64 {
-        if gate.should_yield_to_offload() {
-            break;
-        }
-        let _guard = gate.enter_peer_graph().unwrap();
-    }
-    assert!(gate.should_yield_to_offload());
+    wait_for_offload_turn(&gate);
 
     // Send PREPARE for frame 2: wait until the peer has validated frame 2, passed the
     // should_drain_for_offload() check, and parked in the active loop, then verify READY
@@ -1216,14 +1344,7 @@ fn peer_control_loop_rejects_protocol_violations() {
     let ot = thread::spawn(move || {
         assert!(og.enter_offload_batch(OffloadPriority::Urgent).is_err());
     });
-    gate.wait_offload_waiting(1, Duration::from_secs(5));
-    for _ in 0..64 {
-        if gate.should_yield_to_offload() {
-            break;
-        }
-        let _guard = gate.enter_peer_graph().unwrap();
-    }
-    assert!(gate.should_yield_to_offload());
+    wait_for_offload_turn(&gate);
     wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
@@ -2151,13 +2272,72 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
         }
     }
 
-    let manifest = pipelined_manifest();
+    let mut manifest = pipelined_manifest();
     let local_ctrl = MockControl::new();
     let peer_ctrl = MockControl::new();
     let peer_sleep = Arc::new(MockPeerSleep::new());
     let peer_sleep_for_thread: Arc<dyn SleepController> = peer_sleep.clone();
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
-    let pm = manifest.clone();
+    let commit_cap = manifest.completion_token_capacity;
+    let mb_words =
+        crate::grammar_delivery::mailbox_words(manifest.request_capacity(), commit_cap).unwrap();
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "gd_mailbox".into(),
+        address: 0x40_0000,
+        nbytes: mb_words * 8,
+        dtype: Dtype::Int64,
+        shape: vec![mb_words],
+        strides: vec![1],
+    });
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "gd_rmi".into(),
+        address: 0x50_0000,
+        nbytes: 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4],
+        strides: vec![1],
+    });
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "gd_masks".into(),
+        address: 0x60_0000,
+        nbytes: 4 * 2 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 2],
+        strides: vec![2, 1],
+    });
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: 2,
+        commit_token_capacity: commit_cap,
+        readiness_interval: None,
+    };
+    let coord_gd = crate::grammar_delivery::Controller::new_for_test(
+        gd_desc.clone(),
+        manifest.request_capacity(),
+        commit_cap,
+    )
+    .unwrap();
+    let peer_gd = crate::grammar_delivery::Controller::new_peer_for_test(
+        gd_desc,
+        manifest.request_capacity(),
+        commit_cap,
+    )
+    .unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: coord_gd,
+        rank: 0,
+        event: 0x1234,
+    });
+    let mut pm = manifest.clone();
+    pm.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: peer_gd.clone(),
+        rank: 0,
+        event: 0x5678,
+    });
     let pc = peer_ctrl.clone();
     let peer_thread = thread::spawn(move || {
         serve_rank_with_controller(
@@ -2195,10 +2375,12 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
     assert_eq!(slept_l1.reclaimed_bytes, 4 << 30);
     assert_eq!(slept_l1.kept_mapped_bytes, 64 << 20);
     assert_eq!(slept_l1.host_backup_bytes, 2 << 30);
+    assert_eq!(peer_gd.device_reset_epoch(), 0);
     let woken_l1 = coord
         .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
         .unwrap();
     assert_eq!(woken_l1.restored_bytes, 4 << 30);
+    assert_eq!(peer_gd.device_reset_epoch(), 1);
 
     coord.validate_peers_sleep(SleepLevel::Level2).unwrap();
     let slept_l2 = coord
@@ -2206,10 +2388,12 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
         .unwrap();
     assert_eq!(slept_l2.level, 2);
     assert_eq!(slept_l2.host_backup_bytes, 0);
+    assert_eq!(peer_gd.device_reset_epoch(), 1);
     let woken_l2 = coord
         .wake_peers(SleepLevel::Level2, Duration::from_secs(60))
         .unwrap();
     assert_eq!(woken_l2.restored_bytes, 4 << 30);
+    assert_eq!(peer_gd.device_reset_epoch(), 2);
 
     // Run another step after wake to prove the protocol stays aligned.
     assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
@@ -4541,5 +4725,399 @@ fn wire_layout_and_peer_sleep_enforce_async_transfers_agreement() {
     drop(coord);
     assert!(shutdown0.drained && shutdown0.error.is_none());
     let shutdown1 = peer_thread.join().unwrap();
+    assert!(shutdown1.drained && shutdown1.error.is_none());
+}
+
+struct MockPeerResizeController {
+    max_pages: u32,
+    resizable_end: u32,
+    granule_pages: u32,
+    min_pages: u32,
+    page_bytes: u64,
+    active_pages: Mutex<u32>,
+    fail_next_resize: Mutex<Option<Error>>,
+    wrong_active_reply: Mutex<Option<u32>>,
+    wrong_align_reply: Mutex<Option<u32>>,
+    calls: Mutex<Vec<u32>>,
+}
+
+impl MockPeerResizeController {
+    fn new(max_pages: u32, granule_pages: u32, min_pages: u32, page_bytes: u64) -> Self {
+        Self {
+            max_pages,
+            resizable_end: max_pages,
+            granule_pages,
+            min_pages,
+            page_bytes,
+            active_pages: Mutex::new(max_pages),
+            fail_next_resize: Mutex::new(None),
+            wrong_active_reply: Mutex::new(None),
+            wrong_align_reply: Mutex::new(None),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn active(&self) -> u32 {
+        *self.active_pages.lock().unwrap()
+    }
+}
+
+impl crate::execution::SleepController for MockPeerResizeController {
+    fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+        Ok(())
+    }
+
+    fn sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+    ) -> Result<crate::execution::SleepOutcome> {
+        Ok(crate::execution::SleepOutcome {
+            level: level.as_u8(),
+            ..Default::default()
+        })
+    }
+
+    fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+        Ok(crate::execution::WakeOutcome::default())
+    }
+
+    fn status(&self) -> crate::execution::SleepStatus {
+        crate::execution::SleepStatus::default()
+    }
+
+    fn cache_capacity_geometry(&self) -> Option<crate::execution::CacheCapacityVmmGeometry> {
+        let active = *self.active_pages.lock().unwrap();
+        Some(crate::execution::CacheCapacityVmmGeometry {
+            max_device_pages: self.max_pages,
+            resizable_device_end: self.resizable_end,
+            active_device_pages: active,
+            page_bytes: self.page_bytes,
+            granule_pages: self.granule_pages,
+            min_device_pages: self.min_pages,
+            max_device_bytes: u64::from(self.max_pages) * self.page_bytes,
+            active_device_bytes: u64::from(active) * self.page_bytes,
+        })
+    }
+
+    fn align_cache_capacity_pages(&self, target_device_pages: u32) -> Result<u32> {
+        if let Some(forced) = self.wrong_align_reply.lock().unwrap().take() {
+            return Ok(forced);
+        }
+        let clamped = target_device_pages.max(self.min_pages);
+        let aligned = clamped
+            .div_ceil(self.granule_pages)
+            .saturating_mul(self.granule_pages)
+            .min(self.max_pages);
+        Ok(aligned)
+    }
+
+    fn resize_device_kv(
+        &self,
+        target_device_pages: u32,
+    ) -> Result<crate::execution::CacheResizeVmmOutcome> {
+        self.calls.lock().unwrap().push(target_device_pages);
+        if let Some(err) = self.fail_next_resize.lock().unwrap().take() {
+            return Err(err);
+        }
+        let mut active = self.active_pages.lock().unwrap();
+        let prev = *active;
+        *active = target_device_pages;
+        let reported = self
+            .wrong_active_reply
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(target_device_pages);
+        Ok(crate::execution::CacheResizeVmmOutcome {
+            active_device_pages: reported,
+            active_device_bytes: u64::from(target_device_pages) * self.page_bytes,
+            reclaimed_bytes: u64::from(prev.saturating_sub(target_device_pages)) * self.page_bytes,
+            restored_bytes: u64::from(target_device_pages.saturating_sub(prev)) * self.page_bytes,
+        })
+    }
+}
+
+#[test]
+fn peer_resize_kv_query_align_shrink_grow_and_resumes_steps() {
+    let manifest = pipelined_manifest();
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    let resize1 = Arc::new(MockPeerResizeController::new(64, 8, 8, 2 << 20));
+    let resize2 = Arc::new(MockPeerResizeController::new(64, 12, 12, 4 << 20));
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let pm1 = manifest.clone();
+    let pc1 = peer1_ctrl.clone();
+    let sc1: Arc<dyn crate::execution::SleepController> = resize1.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p1,
+            1,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm1, pc1),
+            Some(sc1),
+        )
+    });
+    let pm2 = manifest.clone();
+    let pc2 = peer2_ctrl.clone();
+    let sc2: Arc<dyn crate::execution::SleepController> = resize2.clone();
+    let t2 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p2,
+            2,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm2, pc2),
+            Some(sc2),
+        )
+    });
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    let geoms = coord.query_peers_cache_capacity().unwrap();
+    assert_eq!(geoms.len(), 2);
+    assert_eq!(geoms[0].unwrap().granule_pages, 8);
+    assert_eq!(geoms[0].unwrap().page_bytes, 2 << 20);
+    assert_eq!(geoms[1].unwrap().granule_pages, 12);
+    assert_eq!(geoms[1].unwrap().page_bytes, 4 << 20);
+
+    // Alignment takes max across peers and sums mapped bytes at each peer's aligned ceiling.
+    assert_eq!(coord.align_peers_cache_capacity(10).unwrap().0, 16);
+    assert_eq!(
+        coord.align_peers_cache_capacity(24).unwrap(),
+        (24, 24 * (6 << 20))
+    );
+
+    let shrunk = coord
+        .resize_kv_peers(24, 64, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(shrunk.active_device_pages, 24);
+    assert_eq!(shrunk.active_device_bytes, 24 * (6 << 20));
+    assert_eq!(shrunk.reclaimed_bytes, 40 * (6 << 20));
+    assert_eq!(shrunk.restored_bytes, 0);
+    assert_eq!(resize1.active(), 24);
+    assert_eq!(resize2.active(), 24);
+
+    // Execute a graph step while shrunk to confirm peer streams remain live.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    while local_ctrl.state.lock().unwrap().submitted.is_empty() {
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    peer1_ctrl.wait_submitted(1);
+    peer2_ctrl.wait_submitted(1);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 200));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 300));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(1));
+
+    let grown = coord
+        .resize_kv_peers(64, 24, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(grown.active_device_pages, 64);
+    assert_eq!(grown.active_device_bytes, 64 * (6 << 20));
+    assert_eq!(grown.reclaimed_bytes, 0);
+    assert_eq!(grown.restored_bytes, 40 * (6 << 20));
+    assert_eq!(resize1.active(), 64);
+    assert_eq!(resize2.active(), 64);
+
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    while local_ctrl.state.lock().unwrap().submitted.len() < 2 {
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    peer1_ctrl.wait_submitted(2);
+    peer2_ctrl.wait_submitted(2);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(2), 0, 100));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(2), 0, 200));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(2), 0, 300));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(2));
+
+    let shutdown0 = coord.close();
+    drop(coord);
+    assert!(shutdown0.drained && shutdown0.error.is_none());
+    assert!(t1.join().unwrap().drained);
+    assert!(t2.join().unwrap().drained);
+}
+
+#[test]
+fn peer_resize_kv_partial_grow_oom_rolls_back_and_keeps_coordinator_healthy() {
+    let manifest = pipelined_manifest();
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    let resize1 = Arc::new(MockPeerResizeController::new(64, 8, 8, 2 << 20));
+    let resize2 = Arc::new(MockPeerResizeController::new(64, 8, 8, 2 << 20));
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let pm1 = manifest.clone();
+    let pc1 = peer1_ctrl.clone();
+    let sc1: Arc<dyn crate::execution::SleepController> = resize1.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p1,
+            1,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm1, pc1),
+            Some(sc1),
+        )
+    });
+    let pm2 = manifest.clone();
+    let pc2 = peer2_ctrl.clone();
+    let sc2: Arc<dyn crate::execution::SleepController> = resize2.clone();
+    let t2 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p2,
+            2,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm2, pc2),
+            Some(sc2),
+        )
+    });
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    coord
+        .resize_kv_peers(24, 64, Duration::from_secs(30))
+        .unwrap();
+    *resize2.fail_next_resize.lock().unwrap() = Some(Error::admission(
+        AdmissionError::Capacity,
+        "peer 2 VRAM OOM during KV cache grow",
+    ));
+    let err = coord
+        .resize_kv_peers(64, 24, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Capacity(_))),
+        "{err:?}"
+    );
+    assert!(coord.poison.is_none());
+    assert_eq!(resize1.active(), 24, "peer 1 must roll back to 24 pages");
+    assert_eq!(resize2.active(), 24, "peer 2 must stay at 24 pages");
+
+    // Retry succeeds and step execution remains healthy.
+    let grown = coord
+        .resize_kv_peers(64, 24, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(grown.active_device_pages, 64);
+    assert_eq!(resize1.active(), 64);
+    assert_eq!(resize2.active(), 64);
+
+    let shutdown0 = coord.close();
+    drop(coord);
+    assert!(shutdown0.drained && shutdown0.error.is_none());
+    assert!(t1.join().unwrap().drained);
+    assert!(t2.join().unwrap().drained);
+}
+
+#[test]
+fn peer_resize_kv_mismatched_reply_or_downward_align_poisons_coordinator() {
+    for downward_align in [true, false] {
+        let manifest = pipelined_manifest();
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let resize = Arc::new(MockPeerResizeController::new(64, 8, 8, 2 << 20));
+        if downward_align {
+            *resize.wrong_align_reply.lock().unwrap() = Some(16);
+        } else {
+            *resize.wrong_active_reply.lock().unwrap() = Some(32);
+        }
+        let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest.clone();
+        let pc = peer_ctrl.clone();
+        let sc: Arc<dyn crate::execution::SleepController> = resize.clone();
+        let t1 = thread::spawn(move || {
+            serve_rank_with_controller(
+                p1,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+                Some(sc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1], move |m| {
+            Ok(MockEngine::new(m, lc))
+        })
+        .unwrap();
+
+        let err = if downward_align {
+            coord.align_peers_cache_capacity(24).expect_err(
+                "coordinator must poison when a peer aligns KV cache target downward",
+            )
+        } else {
+            coord
+                .resize_kv_peers(24, 64, Duration::from_secs(30))
+                .expect_err(
+                    "coordinator must poison when a peer reports active_device_pages != target_pages",
+                )
+        };
+        assert!(matches!(err, Error::Execution(_)), "{err:?}");
+        assert!(
+            coord.poison.is_some(),
+            "protocol invariant violation must poison coordinator"
+        );
+        let _ = coord.close();
+        drop(coord);
+        let _ = t1.join().unwrap();
+    }
+}
+
+#[test]
+fn peer_resize_kv_without_sleep_controller_fails_recoverable_without_poison() {
+    let manifest = pipelined_manifest();
+    let local_ctrl = MockControl::new();
+    let peer_ctrl = MockControl::new();
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let pm = manifest.clone();
+    let pc = peer_ctrl.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p1,
+            1,
+            2,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm, pc),
+            None,
+        )
+    });
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    assert_eq!(coord.query_peers_cache_capacity().unwrap(), vec![None]);
+    let align_err = coord.align_peers_cache_capacity(24).unwrap_err();
+    assert!(
+        matches!(align_err, Error::Admission(AdmissionError::Feature(_))),
+        "{align_err:?}"
+    );
+    let exec_err = coord
+        .resize_kv_peers(24, 64, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        matches!(exec_err, Error::Admission(AdmissionError::Feature(_))),
+        "{exec_err:?}"
+    );
+    assert!(coord.poison.is_none());
+
+    let shutdown0 = coord.close();
+    drop(coord);
+    assert!(shutdown0.drained && shutdown0.error.is_none());
+    let shutdown1 = t1.join().unwrap();
     assert!(shutdown1.drained && shutdown1.error.is_none());
 }

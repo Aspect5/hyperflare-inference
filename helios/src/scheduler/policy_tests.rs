@@ -5699,6 +5699,476 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
 }
 
 #[test]
+fn mixed_graphs_excluded_for_multimodal_prefill_requests() {
+    let mut s = RequestScheduler::new(
+        [23; 32],
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 2,
+            max_sequence_tokens: 8_192,
+            prefill_chunk_size: 512,
+            pages: 128,
+            snapshots: 16,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 248_320,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities {
+                feature_slots: 2,
+                features_per_request: 1024,
+                max_images: 2,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024],
+                patch_features: 0,
+            },
+            draft_pages_per_request: 1,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: Some(4),
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.mixed_graphs(&[(2, 1, 512)]).unwrap();
+    let mut graphs = super::tests::duration_graphs(2);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    for &capacity in &[256usize, 512] {
+        graphs.push(crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 20 * MS,
+            input_bindings: vec![],
+        });
+    }
+    graphs.push(crate::execution::GraphDescriptor {
+        grammar_delivery: false,
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        name: "mixed-2-1-512".into(),
+        kind: GraphKind::Mixed,
+        sampling_mode: SamplingMode::General,
+        draft_tokens: 0,
+        handle: 2000,
+        batch_capacity: 2,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 512,
+        estimated_duration_ns: MS,
+        input_bindings: vec![],
+    });
+    graphs.push(crate::execution::GraphDescriptor {
+        grammar_delivery: false,
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        sampling_mode: SamplingMode::General,
+        draft_tokens: 0,
+        handle: 2001,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: MS,
+        input_bindings: vec![],
+    });
+    s.measured_graph_durations(&graphs).unwrap();
+    s.set_audio_input_slots(2);
+
+    // Admit a vision-conditioned request first and run Init + Vision so it reaches Prefill.
+    let img_req = add(&mut s, 20, 150, 8);
+    s.set_vision_images(img_req, &[256]).unwrap();
+    let img_init = s.phase_plan(GraphKind::Init, Some(img_req));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&img_init, fence).unwrap();
+    complete(&mut s, &img_init, fence, 0, false);
+    let vis = s.plan().unwrap();
+    assert_eq!((vis.kind, vis.token_capacity), (GraphKind::Vision, 256));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&vis, fence).unwrap();
+    complete(&mut s, &vis, fence, 0, false);
+    assert_eq!(s.request(img_req).unwrap().phase, RequestPhase::Prefill);
+
+    // Bring one text decoder online so Mixed would strictly beat Prefill (1 ms vs 20 ms).
+    let decoder = add(&mut s, 10, 64, 8);
+    let init = s.phase_plan(GraphKind::Init, Some(decoder));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&init, fence).unwrap();
+    complete(&mut s, &init, fence, 0, false);
+    let pre = s.phase_plan(GraphKind::Prefill, Some(decoder));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&pre, fence).unwrap();
+    complete(&mut s, &pre, fence, 1, false);
+    if s.request(decoder).unwrap().phase == RequestPhase::Snapshot {
+        let snap = s.phase_plan(GraphKind::Snapshot, Some(decoder));
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&snap, fence).unwrap();
+        complete(&mut s, &snap, fence, 0, false);
+    }
+    assert_eq!(s.request(decoder).unwrap().phase, RequestPhase::Decode);
+    assert!(!RequestScheduler::is_text_only_prefill_request(
+        s.request(img_req).unwrap()
+    ));
+
+    // service_rates must exclude the 1 ms Mixed graph and price only Prefill (20 ms).
+    let (img_rate, _) = s.service_rates(s.request(img_req).unwrap());
+    let expected_rate = 151.0 / 20.0;
+    assert!(
+        (img_rate.unwrap() - expected_rate).abs() < 1e-9,
+        "vision request service rate must exclude Mixed: got {img_rate:?}, expected {expected_rate}"
+    );
+
+    // mixed_candidates must never place the vision request in prefill_slot.
+    let (values, age_price, _) = s.lane_values(0);
+    let mut mixed_out = Vec::new();
+    s.mixed_candidates(&mut mixed_out, &values, age_price, false);
+    assert!(
+        mixed_out
+            .iter()
+            .all(|candidate| candidate.prefill_slot != Some(img_req.slot as usize)),
+        "vision prefill request must not appear as a Mixed prefill lane"
+    );
+
+    // Audio-conditioned request: run Init + AudioEncode so it reaches Prefill.
+    s.cancel(img_req).unwrap();
+    let audio_req = add(&mut s, 30, 128, 8);
+    s.assign_audio_input(audio_req).unwrap();
+    let audio_init = s.phase_plan(GraphKind::Init, Some(audio_req));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&audio_init, fence).unwrap();
+    complete(&mut s, &audio_init, fence, 0, false);
+    let audio_enc = s.phase_plan(GraphKind::AudioEncode, Some(audio_req));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&audio_enc, fence).unwrap();
+    complete(&mut s, &audio_enc, fence, 0, false);
+    assert_eq!(s.request(audio_req).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(s.request_kind(s.request(audio_req).unwrap()), Some(GraphKind::Prefill));
+
+    // Negative case: text-only Mixed(2, 1, 512) without AudioFeatureSlot is excluded.
+    let (audio_rate, _) = s.service_rates(s.request(audio_req).unwrap());
+    assert!(
+        (audio_rate.unwrap() - (129.0 / 20.0)).abs() < 1e-9,
+        "audio request service rate must exclude text-only Mixed: got {audio_rate:?}"
+    );
+    let (values, age_price, _) = s.lane_values(0);
+    let mut audio_mixed = Vec::new();
+    s.mixed_candidates(&mut audio_mixed, &values, age_price, false);
+    assert!(
+        audio_mixed
+            .iter()
+            .all(|candidate| candidate.prefill_slot != Some(audio_req.slot as usize)),
+        "audio prefill request must not appear as a text-only Mixed prefill lane"
+    );
+
+    // Positive case: Mixed(2, 1, 512) declaring AudioFeatureSlot IS eligible for pricing & dispatch.
+    s.set_mixed_prompt_conditioning(&[(
+        (2, 1, 512),
+        MixedPromptConditioning {
+            vision: false,
+            audio: true,
+        },
+    )]);
+    let (audio_rate_pos, _) = s.service_rates(s.request(audio_req).unwrap());
+    assert!(
+        (audio_rate_pos.unwrap() - 129.0).abs() < 1e-9,
+        "audio request service rate must include audio-capable Mixed: got {audio_rate_pos:?}"
+    );
+    let (values, age_price, _) = s.lane_values(0);
+    let mut audio_mixed_pos = Vec::new();
+    s.mixed_candidates(&mut audio_mixed_pos, &values, age_price, false);
+    assert!(
+        audio_mixed_pos
+            .iter()
+            .any(|candidate| candidate.prefill_slot == Some(audio_req.slot as usize)),
+        "audio prefill request must be eligible for an audio-capable Mixed prefill lane"
+    );
+}
+
+#[test]
+fn mixed_prerequisite_scoring_excludes_ineligible_mixed_for_vision() {
+    for variable_cost in [false, true] {
+        let mut s = RequestScheduler::new(
+            [24; 32],
+            SchedulerLimits {
+                request_slots: 4,
+                max_active: 2,
+                max_sequence_tokens: 8_192,
+                prefill_chunk_size: 512,
+                pages: 128,
+                snapshots: 16,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 248_320,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities {
+                    feature_slots: 2,
+                    features_per_request: 1024,
+                    max_images: 2,
+                    patches_per_feature: 4,
+                    patch_capacities: vec![256, 1024],
+                    patch_features: 0,
+                },
+                draft_pages_per_request: 1,
+                completion_inputs: vec![],
+                async_grammar_graphs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: Some(4),
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&[256, 512]).unwrap();
+        s.mixed_graphs(&[(2, 1, 512)]).unwrap();
+        let mut graphs = super::tests::duration_graphs(2);
+        graphs.retain(|g| g.kind != GraphKind::Prefill);
+        for &capacity in &[256usize, 512] {
+            graphs.push(crate::execution::GraphDescriptor {
+                grammar_delivery: false,
+                output_bindings: vec![],
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("prefill-{capacity}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 100 + capacity,
+                batch_capacity: 1,
+                token_capacity: capacity,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 20 * MS,
+                input_bindings: vec![],
+            });
+        }
+        graphs.push(crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: "mixed-2-1-512".into(),
+            kind: GraphKind::Mixed,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 2000,
+            batch_capacity: 2,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            prefill_capacity: 512,
+            estimated_duration_ns: MS,
+            input_bindings: vec![],
+        });
+        s.measured_graph_durations(&graphs).unwrap();
+
+        // Bring a decoder online first, and admit an image request ready for its final Vision pass.
+        let decoder = add(&mut s, 10, 64, 8);
+        ready(&mut s, &[decoder]);
+        let img_req = add(&mut s, 20, 150, 8);
+        s.set_vision_images(img_req, &[256]).unwrap();
+        initialize(&mut s, img_req);
+        assert_eq!(s.request(img_req).unwrap().phase, RequestPhase::Vision);
+
+        if variable_cost {
+            // Fit a fill-dependent Mixed duration predictor (< 2 ms) so continuation_candidate takes
+            // its non-constant Mixed branch while remaining strictly cheaper than 20 ms Prefill.
+            s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+            let mut obs = |tokens: usize, ns: u64| {
+                let step = ScheduledStep {
+                    draft_tokens: 0,
+                    kind: GraphKind::Mixed,
+                    batch_capacity: 2,
+                    token_capacity: 1,
+                    packed_token_capacity: 0,
+                    mixed: Some(MixedStep {
+                        prefill_capacity: 512,
+                        prefill_row: Some(0),
+                        speculative: false,
+                    }),
+                    lanes: vec![ScheduledLane {
+                        request: decoder,
+                        start_position: 0,
+                        tokens,
+                    }],
+                    requires_feedback: true,
+                };
+                s.costs.observe(&step, gpu_time(ns));
+            };
+            obs(0, 500_000);
+            obs(64, 700_000);
+            obs(256, 1_300_000);
+            obs(512, 2_100_000);
+            let pred = s.costs.mixed_entry(2, 1, 512).flatten().unwrap();
+            assert!(!pred.is_constant(), "expected fill-dependent Mixed predictor");
+        }
+
+        let (values, age_price, _) = s.lane_values(0);
+        let mut curves = policy::CurveCache::new(false);
+        let img_slot = img_req.slot as usize;
+        let next = s
+            .next_progress(s.request(img_req).unwrap(), values[img_slot], &mut curves)
+            .unwrap();
+        assert_eq!(
+            next.0,
+            20 * MS,
+            "variable_cost={variable_cost}: next_progress must price 20 ms ordinary Prefill, not ineligible Mixed"
+        );
+
+        let discovery = s.costs.prefill_discovery_availability();
+        let cont = s
+            .continuation_candidate(
+                GraphKind::Vision,
+                1,
+                MS,
+                &[(img_slot, 0.0)],
+                &values,
+                age_price,
+                discovery,
+                &mut curves,
+            )
+            .unwrap();
+        assert_eq!(
+            cont.1.duration_ns,
+            21 * MS,
+            "variable_cost={variable_cost}: Vision continuation must use 1 ms Vision + 20 ms Prefill, not ineligible Mixed"
+        );
+    }
+}
+
+#[test]
+fn completing_tail_bonus_ignores_ineligible_mixed_min_capacity() {
+    let build = |with_text_only_mixed: bool| {
+        let mut s = RequestScheduler::new(
+            [25; 32],
+            SchedulerLimits {
+                request_slots: 4,
+                max_active: 2,
+                max_sequence_tokens: 8_192,
+                prefill_chunk_size: 512,
+                pages: 128,
+                snapshots: 16,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 248_320,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities {
+                    feature_slots: 2,
+                    features_per_request: 1024,
+                    max_images: 2,
+                    patches_per_feature: 4,
+                    patch_capacities: vec![256, 1024],
+                    patch_features: 0,
+                },
+                draft_pages_per_request: 1,
+                completion_inputs: vec![],
+                async_grammar_graphs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: Some(4),
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&[256, 512]).unwrap();
+        if with_text_only_mixed {
+            s.mixed_graphs(&[(2, 1, 64)]).unwrap();
+        }
+        let mut graphs = super::tests::duration_graphs(2);
+        graphs.retain(|g| g.kind != GraphKind::Prefill);
+        for &capacity in &[256usize, 512] {
+            graphs.push(crate::execution::GraphDescriptor {
+                grammar_delivery: false,
+                output_bindings: vec![],
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("prefill-{capacity}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 100 + capacity,
+                batch_capacity: 1,
+                token_capacity: capacity,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 20 * MS,
+                input_bindings: vec![],
+            });
+        }
+        if with_text_only_mixed {
+            graphs.push(crate::execution::GraphDescriptor {
+                grammar_delivery: false,
+                output_bindings: vec![],
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: "mixed-2-1-64".into(),
+                kind: GraphKind::Mixed,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: 2000,
+                batch_capacity: 2,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                prefill_capacity: 64,
+                estimated_duration_ns: MS,
+                input_bindings: vec![],
+            });
+        }
+        // Make batch=2 decode strictly better per token than batch=1 so coalescing bonus > 0.
+        for g in &mut graphs {
+            if g.kind == GraphKind::Decode {
+                g.estimated_duration_ns = if g.batch_capacity == 1 { 10 * MS } else { 12 * MS };
+            }
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+
+        let img_req = add(&mut s, 20, 384, 64);
+        s.set_vision_images(img_req, &[256]).unwrap();
+        initialize(&mut s, img_req);
+        let vis = s.plan().unwrap();
+        assert_eq!((vis.kind, vis.token_capacity), (GraphKind::Vision, 256));
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&vis, fence).unwrap();
+        complete(&mut s, &vis, fence, 0, false);
+        assert_eq!(s.request(img_req).unwrap().phase, RequestPhase::Prefill);
+        let decoder = add(&mut s, 10, 64, 64);
+        ready(&mut s, &[decoder]);
+        // Consume 256 of 384 prompt tokens so 128 remain (fits min ordinary Prefill 256,
+        // exceeds text-only Mixed 64).
+        {
+            let r = s.request_mut(img_req).unwrap();
+            r.consumed_tokens = 256;
+            r.scheduled_consumed = 256;
+        }
+        let mut curves = policy::CurveCache::new(false);
+        let bonus = s.coalescing_prefill_log_bonus(&mut curves)[img_req.slot as usize];
+        assert!(bonus.is_finite(), "expected positive coalescing bonus");
+        bonus
+    };
+
+    let baseline = build(false);
+    let with_mixed = build(true);
+    assert!(
+        (with_mixed - baseline).abs() < 1e-12,
+        "ineligible text-only Mixed(64) must not shrink completing-tail min_cap: baseline={baseline}, with_mixed={with_mixed}"
+    );
+}
+
+#[test]
 fn short_prefill_tail_caps_service_price_on_decode_transition() {
     let mut s = engine(4, true);
     let caps = [128usize, 256, 512];
@@ -10691,8 +11161,21 @@ fn zero_fill_only_mixed_model_does_not_inflate_prefill_service_rates() {
         }],
         requires_feedback: true,
     };
+    // Post-TTL decode-only (work==0) observation updates zero_fill without wiping the existing
+    // 700 ms positive-fill strata or inflating prefill service_rates.
     s.costs.observe(&decode_only_step, gpu_time(MS));
+    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 0, 0), Some(MS));
+    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 2048, 0), Some(700 * MS));
+    let after_preserved_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
+    assert!(
+        (after_preserved_rate - baseline_rate).abs() < 1e-6,
+        "decode-only Mixed observation must not inflate prefill service_rates: before={baseline_rate}, after={after_preserved_rate}"
+    );
 
+    // On a genuinely zero-fill-only Mixed entry (never observed with work > 0), positive-fill
+    // queries stay unmeasured (0 ns) and must not inflate prefill service_rates.
+    s.costs.set_measured(&decode_only_step, 0);
+    s.costs.observe(&decode_only_step, gpu_time(MS));
     assert_eq!(s.costs.mixed_duration(4, 1, 2048, 0, 0), Some(MS));
     assert_eq!(s.costs.mixed_duration(4, 1, 2048, 2048, 0), Some(0));
     let after_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
@@ -11954,7 +12437,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
 
         // With only a retiring KV page (0 retiring snapshots), waiting cannot unlock a
         // 2nd snapshot for lane 1, so checkpoint_anchor_waiting must stay false.
-        let held_page = s.free_pages.pop_first().unwrap();
+        let held_page = s.pop_free_page().unwrap();
         s.retired.push(RetiredRequest {
             image_slot: None,
             audio_slot: None,
@@ -16058,4 +16541,860 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
         "prefill_only Snapshot must never count as age-priced terminal cleanup"
     );
     s.cancel(po).unwrap();
+}
+
+#[test]
+fn ttft_interleave_survives_refresh_probe_and_serves_full_cohort() {
+    // Reproduces a stale batch=1 speculative timing refresh firing during ttft_interleave == 1
+    // with 8 active decoders: the 1-of-8 probe must not consume the interleave round, so the
+    // next step runs an ordinary 8-decoder round before the overdue prompt forces another chunk.
+    let freshen_non_b1 = |sched: &mut RequestScheduler, batches: &[usize]| {
+        for &batch in batches {
+            for width in [1, 2, 4, 8] {
+                set_cost(sched, GraphKind::Speculative, batch, width, 4 * MS);
+            }
+            set_cost(sched, GraphKind::Decode, batch, 1, 4 * MS);
+        }
+        set_cost(sched, GraphKind::Decode, 1, 1, 4 * MS);
+        for cap in [64, 128, 256, 512] {
+            set_cost(sched, GraphKind::Prefill, 1, cap, 20 * MS);
+        }
+        set_cost(sched, GraphKind::Init, 1, 1, MS);
+        set_cost(sched, GraphKind::Snapshot, 1, 1, MS);
+    };
+
+    let mut s = engine(16, true);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    let decoders: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 512)).collect();
+    ready(&mut s, &decoders);
+
+    // Advance past estimate_ttl_ns so batch=1 speculative becomes stale, then freshen every other
+    // graph shape so only batch=1 speculative is stale.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 100 * MS)
+        .unwrap();
+    let overdue = add(&mut s, 99, 2048, 64);
+    initialize(&mut s, overdue);
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    freshen_non_b1(&mut s, &[2, 4, 6, 8, 12, 16]);
+
+    // Confirm Speculative(batch=1, width=2) is stale while non-b1 shapes are fresh.
+    let stale_key = cost::Key {
+        kind: GraphKind::Speculative,
+        batch: 1,
+        tokens: 2,
+        drafts: 1,
+        prefill: 0,
+        packed: 2,
+    };
+    assert!(!s.costs.is_fresh(stale_key));
+
+    // Step 1: TTFT guard forces the overdue prompt's prefill chunk and refills ttft_interleave.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let forced1 = step(&mut s, 0);
+    assert_eq!(forced1.origin, PlanOrigin::Ordinary);
+    assert!(forced1.kind.is_prefill());
+    assert_eq!(forced1.lanes.len(), 1);
+    assert_eq!(forced1.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // Step 2: Funded timing refresh picks a stale batch=1 speculative probe (1 of 8 decoders).
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = step(&mut s, 0);
+    assert!(
+        matches!(probe.origin, PlanOrigin::RefreshStart(_)),
+        "expected RefreshStart probe, got {:?}",
+        probe.origin
+    );
+    assert_eq!(probe.batch_capacity, 1);
+    assert_eq!(probe.lanes.len(), 1);
+    assert_eq!(
+        s.ttft_interleave, 1,
+        "RefreshStart probe must not consume ttft_interleave"
+    );
+
+    // Step 3: Next step must be an ordinary full-cohort speculative round serving all 8 decoders.
+    let interleave = step(&mut s, 0);
+    assert_eq!(interleave.origin, PlanOrigin::Ordinary);
+    assert_eq!(interleave.kind, GraphKind::Speculative);
+    assert_eq!(
+        interleave.lanes.len(),
+        8,
+        "waiting decoders must get their full-cohort interleave round after RefreshStart"
+    );
+    assert_eq!(s.ttft_interleave, 0);
+
+    // Step 4: Now that ttft_interleave is spent, the TTFT guard forces the next prefill chunk.
+    let forced2 = step(&mut s, 0);
+    assert_eq!(forced2.origin, PlanOrigin::Ordinary);
+    assert!(forced2.kind.is_prefill());
+    assert_eq!(forced2.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // TtftOrder::Shortest: RefreshStart preserves both ttft_interleave and ttft_owe_oldest.
+    let mut shortest = engine(8, true);
+    shortest
+        .configure_policy(PolicyConfig {
+            ttft_order: TtftOrder::Shortest,
+            ..PolicyConfig::interactive()
+        })
+        .unwrap();
+    let decs: Vec<_> = (1..=4).map(|id| add(&mut shortest, id, 64, 512)).collect();
+    ready(&mut shortest, &decs);
+    let long_oldest = add(&mut shortest, 10, 4096, 64);
+    initialize(&mut shortest, long_oldest);
+    shortest.advance_to(shortest.now_ns + 10 * MS).unwrap();
+    let short_newer = add(&mut shortest, 11, 1024, 64);
+    initialize(&mut shortest, short_newer);
+    shortest
+        .advance_to(shortest.now_ns + shortest.policy.estimate_ttl_ns + 100 * MS)
+        .unwrap();
+    freshen_non_b1(&mut shortest, &[2, 4, 6, 8]);
+
+    let first_short = step(&mut shortest, 0);
+    assert!(first_short.kind.is_prefill());
+    assert_eq!(first_short.lanes[0].request, short_newer);
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(shortest.ttft_owe_oldest);
+
+    shortest.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let short_probe = step(&mut shortest, 0);
+    assert!(matches!(short_probe.origin, PlanOrigin::RefreshStart(_)));
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(shortest.ttft_owe_oldest);
+
+    let short_decode = step(&mut shortest, 0);
+    assert_eq!(short_decode.origin, PlanOrigin::Ordinary);
+    assert_eq!(short_decode.kind, GraphKind::Speculative);
+    assert_eq!(short_decode.lanes.len(), 4);
+    assert_eq!(shortest.ttft_interleave, 0);
+    assert!(shortest.ttft_owe_oldest);
+
+    let owed_oldest = step(&mut shortest, 0);
+    assert!(owed_oldest.kind.is_prefill());
+    assert_eq!(owed_oldest.lanes[0].request, long_oldest);
+    assert_eq!(shortest.ttft_interleave, 1);
+    assert!(!shortest.ttft_owe_oldest);
+}
+
+#[test]
+fn ttft_interleave_preserved_by_acceptance_probe_and_discovery() {
+    // Subcase A: AcceptanceStart probe during ttft_interleave == 1 must not consume the
+    // interleave round.
+    let mut s = engine(4, true);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    let d1 = add(&mut s, 1, 64, 512);
+    let d2 = add(&mut s, 2, 64, 512);
+    ready(&mut s, &[d1, d2]);
+    // Make width=1 fast enough to win ordinary selection while width=8 is a valid optimistic
+    // acceptance probe candidate.
+    for batch in [1, 2, 4] {
+        set_cost(&mut s, GraphKind::Speculative, batch, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 2, 4 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 4, 6 * MS);
+        set_cost(&mut s, GraphKind::Speculative, batch, 8, 8 * MS);
+    }
+    for cap in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 200 * MS);
+    }
+    // Drive low observed acceptance on d1/d2 so width=1 wins ordinary selection, while keeping
+    // low weight so Hoeffding UCB makes a wider acceptance probe attractive.
+    for &h in &[d1, d2] {
+        let r = s.request_mut(h).unwrap();
+        let generated = r.generated_tokens;
+        r.acceptance.observe(generated, 7, 0, true, None);
+    }
+
+    let overdue = add(&mut s, 3, 2048, 64);
+    initialize(&mut s, overdue);
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+
+    let forced1 = step(&mut s, 0);
+    assert!(forced1.kind.is_prefill());
+    assert_eq!(forced1.lanes[0].request, overdue);
+    assert_eq!(s.ttft_interleave, 1);
+
+    // Fund acceptance learning only (not timing refresh).
+    s.refresh.credit_ns = 0.0;
+    s.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = step(&mut s, 0);
+    assert!(
+        matches!(probe.origin, PlanOrigin::AcceptanceStart(_)),
+        "expected AcceptanceStart probe, got {:?} ({:?} w={})",
+        probe.origin,
+        probe.kind,
+        probe.token_capacity
+    );
+    assert_eq!(
+        s.ttft_interleave, 1,
+        "AcceptanceStart probe must not consume ttft_interleave"
+    );
+
+    // Next step is an ordinary decode round that consumes ttft_interleave (1 -> 0).
+    let ordinary_dec = step(&mut s, 0);
+    assert_eq!(ordinary_dec.origin, PlanOrigin::Ordinary);
+    assert_eq!(ordinary_dec.kind, GraphKind::Speculative);
+    assert_eq!(s.ttft_interleave, 0);
+
+    // Subcase B: Discovery on another request (including an unmeasured Decode shape and a
+    // non-overdue Init step) does not consume ttft_interleave, whereas Discovery on a Prefill
+    // chunk of the overdue request itself still refills ttft_interleave.
+    let mut disc = cold_engine(4, false);
+    disc.configure_policy(PolicyConfig::interactive()).unwrap();
+    set_cost(&mut disc, GraphKind::Decode, 1, 1, 2 * MS);
+    set_cost(&mut disc, GraphKind::Snapshot, 1, 1, MS);
+    let dec2 = add(&mut disc, 1, 64, 512);
+    {
+        let r = disc.request_mut(dec2).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+    }
+    let overdue2 = add(&mut disc, 2, 2048, 64);
+    {
+        let r = disc.request_mut(overdue2).unwrap();
+        r.phase = RequestPhase::Prefill;
+    }
+    disc.advance_to(disc.now_ns + 100 * MS).unwrap();
+
+    // Prefill is unmeasured while Decode(1) is measured: overdue2's first prefill chunk runs as
+    // PlanOrigin::Discovery (cold-seed prefill) and MUST still refill ttft_interleave = 1.
+    let disc_overdue = measured_step(&mut disc, 20 * MS, 0);
+    assert_eq!(disc_overdue.origin, PlanOrigin::Discovery);
+    assert!(disc_overdue.kind.is_prefill());
+    assert_eq!(disc_overdue.lanes[0].request, overdue2);
+    assert_eq!(
+        disc.ttft_interleave, 1,
+        "Discovery prefill chunk of the overdue request must refill ttft_interleave"
+    );
+
+    // Admit another prompt while Init(1) is unmeasured: next plan runs PlanOrigin::Discovery on
+    // other2's Init, which must NOT consume ttft_interleave (would decrement under Ordinary or
+    // under a !origin.is_probe() guard).
+    let other2 = add(&mut disc, 3, 256, 64);
+    let disc_other = measured_step(&mut disc, MS, 0);
+    assert_eq!(disc_other.origin, PlanOrigin::Discovery);
+    assert_eq!(disc_other.kind, GraphKind::Init);
+    assert_eq!(disc_other.lanes[0].request, other2);
+    assert_eq!(
+        disc.ttft_interleave, 1,
+        "Discovery on another request must not consume ttft_interleave"
+    );
+
+    // Next step is an ordinary round excluding overdue2, which decrements ttft_interleave 1 -> 0.
+    let after_disc = measured_step(&mut disc, 2 * MS, 0);
+    assert_eq!(after_disc.origin, PlanOrigin::Ordinary);
+    assert!(after_disc.lanes.iter().all(|l| l.request != overdue2));
+    assert_eq!(disc.ttft_interleave, 0);
+}
+
+#[test]
+fn ttft_interleave_ordinary_non_overdue_steps_decrement_even_without_age_price() {
+    // Under both interactive (decode_age_price > 0) and throughput + ttft_target_ms
+    // (decode_age_price == 0.0), ordinary steps excluding the overdue request—including another
+    // prompt's Prefill while decoders wait—decrement ttft_interleave so the overdue prompt
+    // retains a strict round bound and is never starved.
+    for (label, policy) in [
+        ("interactive", PolicyConfig::interactive()),
+        (
+            "throughput+ttft",
+            PolicyConfig {
+                ttft_target_ms: 50.0,
+                ..PolicyConfig::throughput()
+            },
+        ),
+    ] {
+        let mut s = engine(4, false);
+        s.configure_policy(policy).unwrap();
+        let d1 = add(&mut s, 1, 64, 512);
+        let d2 = add(&mut s, 2, 64, 512);
+        ready(&mut s, &[d1, d2]);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 40 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 40 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 2 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 256, 2 * MS);
+
+        let overdue = add(&mut s, 10, 2048, 64);
+        initialize(&mut s, overdue);
+        s.advance_to(s.now_ns + 100 * MS).unwrap();
+        let now = s.now_ns;
+        for &h in &[d1, d2] {
+            s.request_mut(h).unwrap().accounting.last_output_ns = Some(now);
+        }
+        let other = add(&mut s, 11, 2048, 64);
+        initialize(&mut s, other);
+
+        // Step 1: TTFT guard forces overdue's chunk -> ttft_interleave = 1.
+        let forced1 = step(&mut s, 0);
+        assert_eq!(forced1.origin, PlanOrigin::Ordinary);
+        assert!(forced1.kind.is_prefill());
+        assert_eq!(forced1.lanes[0].request, overdue);
+        assert_eq!(s.ttft_interleave, 1, "{label}");
+
+        // Step 2: Ordinary selection picks other's Prefill chunk -> decrements 1 -> 0.
+        let other_prefill = step(&mut s, 0);
+        assert_eq!(other_prefill.origin, PlanOrigin::Ordinary);
+        assert!(other_prefill.kind.is_prefill());
+        assert_eq!(other_prefill.lanes[0].request, other);
+        assert_eq!(
+            s.ttft_interleave, 0,
+            "{label}: ordinary step excluding overdue must decrement ttft_interleave"
+        );
+
+        // Step 3: Strict round bound holds—TTFT guard forces overdue's next chunk immediately.
+        let forced2 = step(&mut s, 0);
+        assert_eq!(forced2.origin, PlanOrigin::Ordinary);
+        assert!(forced2.kind.is_prefill());
+        assert_eq!(forced2.lanes[0].request, overdue);
+        assert_eq!(s.ttft_interleave, 1, "{label}");
+    }
+
+    // Overdue request's own non-chunk lifecycle step (Init) leaves ttft_interleave unchanged.
+    let mut life = engine(4, false);
+    life.configure_policy(PolicyConfig::interactive()).unwrap();
+    let overdue_init = add(&mut life, 20, 2048, 64);
+    life.advance_to(life.now_ns + 100 * MS).unwrap();
+    life.ttft_interleave = 1;
+    let init_plan = life.phase_plan(GraphKind::Init, Some(overdue_init));
+    let f = Fence(life.submitted.0 + 1);
+    life.commit(&init_plan, f).unwrap();
+    assert_eq!(
+        life.ttft_interleave, 1,
+        "overdue request's own Init lifecycle step must leave ttft_interleave unchanged"
+    );
+    complete(&mut life, &init_plan, f, 0, true);
+}
+
+#[test]
+fn partial_terminal_prefill_sibling_does_not_lock_out_prefill_discovery() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 8_192,
+            pages: 1_024,
+            snapshots: 64,
+        },
+        &[2048, 4096, 8192],
+        &[4096, 8192],
+        false,
+        |_| 0,
+        |_| 0,
+    );
+    s.configure_policy(PolicyConfig { decode_age_price: 0.01, ..Default::default() })
+        .unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, 5 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 195 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 8192, 720_400_000);
+
+    // Execute a 2176-token prompt through TerminalPrefill(4096) at partial fill (406.2 ms)
+    // so TerminalPrefill(4096) is measured without a near-full observation while Prefill(4096)
+    // remains unmeasured.
+    let bg = add(&mut s, 1, 2176, 1);
+    initialize(&mut s, bg);
+    let bg_plan = measured_step(&mut s, 406_200_000, 1);
+    assert_eq!(
+        (bg_plan.kind, bg_plan.token_capacity, bg_plan.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 4096, 2176)
+    );
+    s.cancel(bg).unwrap();
+
+    // Admit an active decoder (age_price > 0) and an 8192-token prompt where Prefill(2048),
+    // unmeasured Prefill(4096), and TerminalPrefill(8192) all compete directly.
+    let decoder = add(&mut s, 2, 256, 64);
+    ready(&mut s, &[decoder]);
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    let prompt = add(&mut s, 3, 8192, 16);
+    initialize(&mut s, prompt);
+
+    let (_, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    assert!(age_price > 0.0);
+
+    // With unanchored partial-sibling clamping, Prefill(4096) is priced at the 2K..8K bracket
+    // (370_133_333 ns) instead of 764.6 ms, wins discovery over 2K and 8K, commits, and records
+    // its measured GPU duration on completion.
+    let expected_4k = 195 * MS + (720_400_000 - 195 * MS) * 2048 / 6144;
+    let plan = measured_step(&mut s, 415 * MS, 0);
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens, plan.origin),
+        (GraphKind::Prefill, 4096, 4096, PlanOrigin::Discovery)
+    );
+    assert_eq!(plan.estimated_duration_ns(), expected_4k);
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(415 * MS));
+}
+
+fn vision_ttft_engine(active: usize, prefill_chunk_size: usize) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [19; 32],
+        SchedulerLimits {
+            request_slots: active.next_power_of_two(),
+            max_active: active,
+            max_sequence_tokens: 65_536,
+            prefill_chunk_size,
+            pages: 4096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities {
+                feature_slots: active,
+                features_per_request: 16_384,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024, 4096, 16_384],
+                patch_features: 0,
+            },
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: Some(4),
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    let mut graphs = super::tests::duration_graphs(active);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Decode => MS,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Vision => 2000 * MS,
+            _ => MS / 10,
+        };
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s
+}
+
+#[test]
+fn ttft_guard_skips_unready_vision_request_for_runnable_overdue_prompt() {
+    // Under Oldest: an older Vision request waiting on host conditioning must not hold the
+    // protected TTFT slot and deny forced rounds to a runnable overdue text prompt.
+    let mut s = vision_ttft_engine(4, 512);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Oldest,
+        ttft_decode_interleave: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoder = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[decoder]);
+    let image = add(&mut s, 2, 128, 16);
+    s.set_vision_images(image, &[256]).unwrap();
+    initialize(&mut s, image);
+    s.conditioned_inputs_ready(image, false).unwrap();
+    assert_eq!(s.request(image).unwrap().phase, RequestPhase::Vision);
+
+    s.advance_to(s.now_ns + MS).unwrap();
+    let text = add(&mut s, 3, 2048, 16);
+    initialize(&mut s, text);
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+
+    // Ordinary planning prefers Decode over Prefill here; only the TTFT guard forces `text`.
+    s.ttft_interleave = 1;
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Decode);
+    s.ttft_interleave = 0;
+
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(text));
+    let forced = s.plan().unwrap();
+    assert!(forced.kind.is_prefill());
+    assert_eq!(forced.lanes[0].request, text);
+
+    // Once host conditioning finishes, the older image request reclaims the guarded slot.
+    s.conditioned_inputs_ready(image, true).unwrap();
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(image));
+    let forced_vision = s.plan().unwrap();
+    assert_eq!(forced_vision.kind, GraphKind::Vision);
+    assert_eq!(forced_vision.lanes[0].request, image);
+
+    // Under Shortest: an unready Vision request that is both oldest and shortest must not block
+    // either the shortest runnable prompt or the anti-starvation turn owed to the oldest runnable
+    // prompt.
+    let mut s = vision_ttft_engine(4, 512);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Shortest,
+        ttft_decode_interleave: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoder = add(&mut s, 10, 64, 512);
+    ready(&mut s, &[decoder]);
+    let image = add(&mut s, 11, 128, 16);
+    s.set_vision_images(image, &[256]).unwrap();
+    initialize(&mut s, image);
+    s.conditioned_inputs_ready(image, false).unwrap();
+
+    s.advance_to(s.now_ns + MS).unwrap();
+    let long_text = add(&mut s, 12, 2048, 16);
+    initialize(&mut s, long_text);
+
+    s.advance_to(s.now_ns + MS).unwrap();
+    let short_text = add(&mut s, 13, 1024, 16);
+    initialize(&mut s, short_text);
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(short_text));
+    let first = step(&mut s, 0);
+    assert!(first.kind.is_prefill());
+    assert_eq!(first.lanes[0].request, short_text);
+    assert!(s.ttft_owe_oldest);
+
+    // Spend the single interleave round on Decode, then verify the owed turn goes to `long_text`.
+    let decode_step = step(&mut s, 0);
+    assert_eq!(decode_step.kind, GraphKind::Decode);
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(long_text));
+    let owed = step(&mut s, 0);
+    assert!(owed.kind.is_prefill());
+    assert_eq!(owed.lanes[0].request, long_text);
+    assert!(!s.ttft_owe_oldest);
+}
+
+#[test]
+fn ttft_guard_skips_window_snapshot_ready_request_for_runnable_overdue_prompt() {
+    let mut s = vision_ttft_engine(4, 4096);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Oldest,
+        ttft_decode_interleave: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    // Admit a multi-window image request (5 x 4096 = 20,480 features > 16,384 arena) and advance
+    // it through its first window snapshot via production transitions until
+    // `window_snapshot_ready` is set.
+    let images: Vec<ConditionedInput> = (0..5)
+        .map(|i| ConditionedInput {
+            token_span: 17 + i * 4096..17 + (i + 1) * 4096,
+            feature_range: i * 4096..(i + 1) * 4096,
+            patches: 16_384,
+        })
+        .collect();
+    let mut spec = RequestSpec {
+        prompt: vec![7; images.last().unwrap().token_span.end + 23],
+        message_boundaries: vec![],
+        conditioning: images
+            .iter()
+            .enumerate()
+            .map(|(i, input)| ConditioningEvent {
+                position: input.token_span.start as u64,
+                identity: [i as u8; 32],
+            })
+            .collect(),
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let image = s.admit(spec.clone()).unwrap();
+    s.set_conditioned_inputs(image, &images).unwrap();
+    for _ in 0..64 {
+        let req = s.request(image).unwrap();
+        if req.conditioned_window_ready() {
+            break;
+        }
+        if req.phase == RequestPhase::Vision && !req.conditioned_inputs_ready {
+            s.conditioned_inputs_ready(image, true).unwrap();
+        }
+        step(&mut s, 0);
+    }
+    assert!(s.request(image).unwrap().conditioned_window_ready());
+    assert_eq!(s.request(image).unwrap().phase, RequestPhase::Restore);
+
+    let decoder = add(&mut s, 20, 64, 512);
+    ready(&mut s, &[decoder]);
+    spec.conditioning.clear();
+    spec.prompt = vec![21; 8192];
+    let text = s.admit(spec).unwrap();
+    initialize(&mut s, text);
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    s.ttft_interleave = 1;
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Decode);
+    s.ttft_interleave = 0;
+
+    // `image` is older but waiting on `resume_conditioned_window`; `text` must get the guarded slot.
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(text));
+    let forced = s.plan().unwrap();
+    assert!(forced.kind.is_prefill());
+    assert_eq!(forced.lanes[0].request, text);
+
+    // Resuming the next window clears `window_snapshot_ready` and restores `image` to the guard.
+    let resumed = s.resume_conditioned_window(image).unwrap();
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(resumed));
+    let forced_restore = s.plan().unwrap();
+    assert_eq!(forced_restore.kind, GraphKind::Restore);
+    assert_eq!(forced_restore.lanes[0].request, resumed);
+}
+
+#[test]
+fn ttft_note_round_still_tracks_inflight_non_pipelinable_overdue_request() {
+    // `commit` increments `request.pending` before calling `note_ttft_round`. Keeping in-flight
+    // non-pipelinable requests in `ttft_overdue_requests` ensures `ttft_interleave` is refilled
+    // instead of reset when a Vision step commits.
+    let mut s = vision_ttft_engine(4, 512);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Oldest,
+        ttft_decode_interleave: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoder = add(&mut s, 30, 64, 512);
+    ready(&mut s, &[decoder]);
+    let image = add(&mut s, 31, 128, 16);
+    s.set_vision_images(image, &[256]).unwrap();
+    initialize(&mut s, image);
+    s.conditioned_inputs_ready(image, true).unwrap();
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    s.ttft_interleave = 0;
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Vision);
+    assert_eq!(plan.lanes[0].request, image);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    assert_eq!(s.request(image).unwrap().pending, 1);
+    assert!(!s.eligible(s.request(image).unwrap()));
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(image));
+    assert_eq!(s.ttft_interleave, 2);
+}
+
+#[test]
+fn post_ttl_prefill_spike_retains_large_chunk_and_preserves_refresh_queue_fairness() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 32_768,
+            prefill_chunk_size: 8_192,
+            pages: 2_048,
+            snapshots: 64,
+        },
+        &[2048, 4096, 8192],
+        &[],
+        false,
+        |_| 0,
+        |_| 0,
+    );
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(1_000).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, 5 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+
+    // Establish confirmed (>= 3-sample) baselines: 8192 @ 500ms (16.38 tok/ms) beats
+    // 4096 @ 320ms (12.8 tok/ms) and 2048 @ 200ms (10.24 tok/ms).
+    let prefill_step = |cap| ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Prefill,
+        batch_capacity: 1,
+        token_capacity: cap,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 0,
+            tokens: cap,
+        }],
+        requires_feedback: true,
+    };
+    for _ in 0..3 {
+        s.costs.observe(&prefill_step(2048), gpu_time(200 * MS));
+        s.costs.observe(&prefill_step(4096), gpu_time(320 * MS));
+        s.costs.observe(&prefill_step(8192), gpu_time(500 * MS));
+    }
+
+    // Advance past 30s TTL and inject an isolated 10x spike (5000 ms) on Prefill(8192).
+    let t_spike = ttl + 10_000;
+    s.advance_to(t_spike).unwrap();
+    let req = add(&mut s, 1, 16_384, 16);
+    initialize(&mut s, req);
+    let first = measured_step(&mut s, 5_000 * MS, 0);
+    assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 8192));
+    // Estimator holds 500 ms and advances last_attempt_ns so Prefill(8192) is NOT locked out
+    // AND does NOT jump ahead of untouched stale peers in the refresh queue.
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 0), Some(500 * MS));
+    let k8192 = cost::Key::from_step(&prefill_step(8192));
+    let k4096 = cost::Key::from_step(&prefill_step(4096));
+    let k2048 = cost::Key::from_step(&prefill_step(2048));
+    assert!(!s.costs.is_fresh(k8192));
+    assert!(s.costs.refresh_order(k4096) < s.costs.refresh_order(k8192));
+    assert!(s.costs.refresh_order(k2048) < s.costs.refresh_order(k8192));
+
+    // With full refresh credit, RefreshStart probes an untouched stale peer (2048 or 4096),
+    // never spending a probe on the held incumbent 8192.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let refresh_plan = s.plan().unwrap();
+    assert!(matches!(
+        refresh_plan.origin,
+        PlanOrigin::RefreshStart(k) if k == k2048 || k == k4096
+    ));
+
+    // Ordinary selection (without refresh credit) continues choosing Prefill(8192) for the next
+    // 8192-token chunk instead of regressing to 2 x Prefill(4096), and a normal 500ms replay
+    // resolves [500, 5000, 500] -> 500ms and marks Prefill(8192) fresh.
+    s.refresh.credit_ns = 0.0;
+    let second = measured_step(&mut s, 500 * MS, 0);
+    assert_eq!((second.kind, second.token_capacity), (GraphKind::Prefill, 8192));
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 0), Some(500 * MS));
+    assert!(s.costs.is_fresh(k8192));
+}
+
+#[test]
+fn decode_only_workload_does_not_loop_refresh_start_on_mixed_with_fresh_zero_fill_and_stale_strata() {
+    let mut s = mixed_engine(4, false, &[(4, 1, 2048, 200 * MS)]);
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(1_000).unwrap();
+
+    let decode_only = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep {
+            prefill_capacity: 2048,
+            prefill_row: None,
+            speculative: false,
+        }),
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 128,
+            tokens: 1,
+        }],
+        requires_feedback: true,
+    };
+    let with_prefill = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep {
+            prefill_capacity: 2048,
+            prefill_row: Some(0),
+            speculative: false,
+        }),
+        lanes: vec![
+            ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens: 2048,
+            },
+            ScheduledLane {
+                request: RequestHandle { slot: 1, generation: 1 },
+                start_position: 128,
+                tokens: 1,
+            },
+        ],
+        requires_feedback: true,
+    };
+    let mixed_key = cost::Key::from_step(&decode_only);
+    for _ in 0..3 {
+        s.costs.observe(&decode_only, gpu_time(30 * MS));
+        s.costs.observe(&with_prefill, gpu_time(200 * MS));
+    }
+
+    // Pure decode workload: make Decode faster than Mixed(work==0) so Decode wins ordinary.
+    let d0 = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[d0]);
+
+    // Expire both Mixed modes past TTL, keep Decode fresh, then refresh zero_fill once.
+    s.advance_to(ttl + 5_000).unwrap();
+    let dec_step = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Decode,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: d0,
+            start_position: 64,
+            tokens: 1,
+        }],
+        requires_feedback: false,
+    };
+    s.costs.observe(&dec_step, gpu_time(5 * MS));
+    s.costs.observe(&decode_only, gpu_time(30 * MS));
+    assert!(s.costs.is_fresh_for_mixed(mixed_key, false));
+    assert!(!s.costs.is_fresh_for_mixed(mixed_key, true));
+
+    // Even with full refresh credit, a pure-decode workload must NOT emit RefreshStart(Mixed)
+    // when zero_fill is already fresh (only strata is stale, which a work==0 step cannot refresh).
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let plan = s.plan().unwrap();
+    assert_ne!(
+        plan.origin,
+        PlanOrigin::RefreshStart(mixed_key),
+        "decode-only Mixed must not loop RefreshStart while zero_fill is fresh"
+    );
+
+    // Opposite mode: fresh positive-fill strata + stale zero_fill MUST emit RefreshStart(Mixed)
+    // with CostFreshness::Stale telemetry (reporting zero_fill's duration and freshness), and
+    // commit cleanly.
+    s.advance_to(2 * ttl + 10_000).unwrap();
+    for batch in [1usize, 2, 4] {
+        let mut d = dec_step.clone();
+        d.batch_capacity = batch;
+        s.costs.observe(&d, gpu_time(5 * MS));
+    }
+    s.costs.observe(&with_prefill, gpu_time(200 * MS));
+    assert_eq!(s.costs.duration_for_step(&decode_only, mixed_key), Some(30 * MS));
+    assert_eq!(s.costs.duration_for_step(&with_prefill, mixed_key), Some(200 * MS));
+    assert!(s.costs.is_fresh_for_mixed(mixed_key, true));
+    assert!(!s.costs.is_fresh_for_mixed(mixed_key, false));
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let refresh_plan = s.plan().unwrap();
+    assert_eq!(refresh_plan.origin, PlanOrigin::RefreshStart(mixed_key));
+    assert_eq!(refresh_plan.selected_cost.freshness, CostFreshness::Stale);
+    assert_eq!(refresh_plan.selected_cost.retained_ns, 30 * MS);
+    s.commit(&refresh_plan, Fence(s.submitted.0 + 1)).unwrap();
+
+    // Commit must reject RefreshStart on an unmeasured Mixed mode (only zero_fill measured,
+    // strata unmeasured).
+    let mut unmeasured = mixed_engine(4, false, &[(4, 1, 2048, 0)]);
+    unmeasured.advance_to(1_000).unwrap();
+    unmeasured.costs.observe(&decode_only, gpu_time(30 * MS));
+    assert_eq!(unmeasured.costs.duration_for_step(&with_prefill, mixed_key), Some(0));
+    let mut bad_plan = refresh_plan.clone();
+    bad_plan.origin = PlanOrigin::RefreshStart(mixed_key);
+    bad_plan.selected_cost = unmeasured.selected_cost_for_mixed(mixed_key, true);
+    bad_plan.owner = unmeasured.plan_owner.clone();
+    bad_plan.epochs.clear();
+    bad_plan.step = with_prefill.clone();
+    assert!(unmeasured.commit(&bad_plan, Fence(unmeasured.submitted.0 + 1)).is_err());
+
+    // Conversely, when positive-fill strata are measured (e.g. after warm cost-cache restore)
+    // and zero_fill is not yet measured, decode-only Mixed has a positive fallback prediction
+    // (CostFreshness::Stale, observed_at_ns = None) and stays PlanOrigin::Ordinary on commit.
+    let mut strata_only = mixed_engine(4, false, &[(4, 1, 2048, 0)]);
+    strata_only.advance_to(1_000).unwrap();
+    strata_only.costs.observe(&with_prefill, gpu_time(200 * MS));
+    assert!(strata_only.costs.duration_for_step(&decode_only, mixed_key).unwrap_or(0) > 0);
+    let sel = strata_only.selected_cost_for_mixed(mixed_key, false);
+    assert_eq!(sel.freshness, CostFreshness::Stale);
+    assert_eq!(sel.observed_at_ns, None);
+    assert!(sel.retained_ns > 0);
 }

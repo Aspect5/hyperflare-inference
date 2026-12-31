@@ -34,6 +34,7 @@ mod orbit;
 mod parallax;
 mod plan;
 mod release;
+mod selene;
 mod self_update;
 mod trust;
 #[cfg(windows)]
@@ -155,6 +156,7 @@ fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
         },
         cli::Command::Update(_)
         | cli::Command::Agent(_)
+        | cli::Command::Selene(_)
         | cli::Command::HardwareRevision { .. }
         | cli::Command::HardwarePlan { .. }
         | cli::Command::DeviceCapabilities { .. } => CommandUpdatePolicy {
@@ -181,6 +183,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let cli::Command::HardwarePlan { revision } = &parsed.command {
         let plan = hardware::probe_hub_plan(revision.as_deref())?;
         println!("{}", serde_json::to_string(&plan)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    // Dispatch `flare selene` before home-directory or config.toml resolution so container
+    // launches under an arbitrary UID without `HOME` work out of the box.
+    if matches!(&parsed.command, cli::Command::Selene(_)) {
+        if parsed.config.is_some() {
+            return Err(
+                "`--config` is not used by `flare selene`; configure the cache server with CLI flags"
+                    .into(),
+            );
+        }
+        let cli::Command::Selene(selene_args) = parsed.command else {
+            unreachable!();
+        };
+        selene::run(selene_args)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if let cli::Command::Code { args } = &mut parsed.command
@@ -308,6 +325,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::DeviceCapabilities { .. } => {
             return Err("device-capabilities must be dispatched before config load".into());
+        }
+        cli::Command::Selene(_) => {
+            return Err("selene must be dispatched before config load".into());
         }
         cli::Command::Code { args } => {
             #[cfg(target_os = "linux")]
@@ -446,6 +466,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let key = configuration
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
+    args.validate_disaggregated()?;
+    let prefill_key = if !args.prefill_server.is_empty() {
+        configuration
+            .prefill_api_key_with_home(args.prefill_api_key_file.as_deref(), Some(&home))
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
     // Claim the one-shot swap notice after fallible setup (such as API key loading)
@@ -500,6 +528,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
+            if !args.prefill_server.is_empty() {
+                return Err(
+                    "--prefill-server supports single-host serving only (multi-host cores are not supported)"
+                        .into(),
+                );
+            }
             if args.hosts.is_empty() && args.rank.is_none() && args.rendezvous.is_none() {
                 if let Some((cluster_name, rank_order, peer_hosts)) =
                     auto_orbit_cluster_for_world(world)?
@@ -719,6 +753,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }
     config["api_key"] = key.into();
+    if !args.prefill_server.is_empty() {
+        config["prefill_servers"] = serde_json::json!(args.prefill_server);
+        if let Some(policy) = args.prefill_handoff_policy {
+            config["prefill_handoff_policy"] = policy.as_str().into();
+        }
+        if let Some(prefill_key) = prefill_key.filter(|k| !k.is_empty()) {
+            config["prefill_api_key"] = prefill_key.into();
+        }
+    }
     if !args.allow_origin.is_empty() {
         config["allowed_origins"] = serde_json::json!(args.allow_origin);
     }
@@ -944,6 +987,7 @@ fn select_core_gpus(
     needs: &[flare_helios::runtime_core::RankNeeds],
     is_cluster: bool,
     caps: Option<&flare_helios::runtime_core::DeploymentCapabilities>,
+    shared_ceiling: flare_helios::runtime_core::policy::SharedMemoryCeiling,
     probed_topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
 ) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
     let local_ranks = if is_cluster { 1 } else { needs.len() };
@@ -972,8 +1016,7 @@ fn select_core_gpus(
                     host_snap,
                     fallback_fixed_bytes,
                 )?;
-                let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
-                (is_resident, min_bytes)
+                (!caps.offloads_weights(), min_bytes)
             }
             None => (true, fallback_fixed_bytes),
         };
@@ -982,6 +1025,7 @@ fn select_core_gpus(
             tensor_parallel: needs.len() as u32,
             architecture: needs[0].architecture,
             resident,
+            shared_ceiling,
             min_per_gpu_bytes,
         })
     } else {
@@ -1009,8 +1053,9 @@ fn configure_core_devices(
         } else {
             core.deployment_capabilities()?
         };
-        args.serving.gpus =
-            select_core_gpus(args, &needs, is_cluster, caps.as_ref(), probed_topology)?.gpus;
+        args.serving.gpus = select_core_gpus(
+            args, &needs, is_cluster, caps.as_ref(), core.shared_ceiling(), probed_topology,
+        )?.gpus;
         progress.with_animation_paused(|| environment::configure(&args.gpus))?;
     }
     Ok(())
@@ -1237,6 +1282,23 @@ fn orbit_command(
         cli::OrbitCommand::Wake { cluster, group } => {
             controller.wake(cluster.as_deref(), group.as_deref())
         }
+        cli::OrbitCommand::Resize {
+            cluster,
+            target_kv_bytes,
+            delta_bytes,
+            target_device_pages,
+            timeout,
+            group,
+        } => controller.resize(
+            cluster.as_deref(),
+            group.as_deref(),
+            flare_helios::server::CacheCapacityTarget::from_fields(
+                target_kv_bytes,
+                delta_bytes,
+                target_device_pages,
+            )?,
+            timeout,
+        ),
         cli::OrbitCommand::Rm { group } => controller.remove(&group),
         cli::OrbitCommand::Forget { node } => controller.forget(&node),
         cli::OrbitCommand::Push(push) => controller.push(
@@ -1531,7 +1593,8 @@ fn serve_local(
     cost_cache: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
-    let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    let mut loaded = flare_helios::server::LoadedSession::new(owner, config)
+        .map_err(|failure| failure.message)?;
     #[cfg(target_os = "linux")]
     if cost_cache && let Ok(home) = environment::home_directory() {
         loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
@@ -1887,6 +1950,7 @@ mod tests {
             nvlink_pairs: vec![],
         };
         let tp2_candidate = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp2".into(),
             tensor_parallel: 2,
             architecture: [12, 0],
@@ -1894,6 +1958,7 @@ mod tests {
             min_per_gpu_bytes: 20 * gib,
         };
         let huge_tp1_candidate = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp1".into(),
             tensor_parallel: 1,
             architecture: [12, 0],
@@ -1985,6 +2050,9 @@ mod tests {
                 fixed_device_bytes: 54 * gib,
                 fixed_mapped_host_bytes: 0,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: Vec::new(),
                 kv_planes: vec![KvPlaneBounds {
                     name: "kv".into(),
@@ -2032,6 +2100,7 @@ mod tests {
         .unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: caps.deployment_id.clone(),
             tensor_parallel: 1,
             architecture: [12, 1],
@@ -2137,6 +2206,7 @@ mod tests {
 
         let gib = 1u64 << 30;
         let cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "tp2".into(),
             tensor_parallel: 2,
             architecture: [12, 0],

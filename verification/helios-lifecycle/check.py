@@ -53,7 +53,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
-           "PARALLEL_PROTOCOL_EDGE ", 31)]
+           "PARALLEL_PROTOCOL_EDGE ", 35)]
 SHARED_RESIDENT_CHECK = (
     "SharedResident",
     "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
@@ -866,6 +866,18 @@ def main():
                  "        !.peerUndrainedTuning[p] = TRUE,\n"
                  "        !.peerPhase[p] = \"Serving\",",
                  "UndrainedTuningAbandonsPeer"),
+                ("ParallelProtocol",
+                 "        !.resizeActive = FALSE,\n"
+                 "        !.peerPages = [p \\in Peers |-> before.coordPages]]",
+                 "        !.resizeActive = FALSE]",
+                 "ResizeKeepsRanksAligned"),
+                ("ParallelProtocol",
+                 "    /\\ before.sleepState = \"Awake\"\n"
+                 "    /\\ ~before.resizeActive\n"
+                 "    /\\ \\A p \\in Peers : before.peerPages[p] = before.coordPages",
+                 "    /\\ before.sleepState = \"Awake\"\n"
+                 "    /\\ TRUE",
+                 "ResizeKeepsRanksAligned"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -962,6 +974,13 @@ def main():
                  "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",
                  "    let requires_empty_queue = requires_empty_queue;",
                  "DiffusionDenoise must not chain an output_bindings graph"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::check_completion_deadline_reports_first_expired_pending_frame", [
+                ("completion deadline check ignores expiry",
+                 "        (elapsed > timeout).then_some((frame, elapsed))",
+                 "        false.then_some((frame, elapsed))",
+                 "expired pending frame must fail completion deadline check"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
                 "execution::threaded::protocol_tests::rank_outputs_agree_only_when_every_all_rank_copy_is_identical", [
@@ -1107,6 +1126,56 @@ def main():
                  "                }",
                  "                let _ = migration_error;",
                  "close must report the drained KV migration error"),
+                ("threaded poll_ranks enforces deadline before draining completions",
+                 "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(completion) = self.local.poll()? {\n"
+                 "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
+                 "        }\n"
+                 "        self.drain_peer_replies()?;\n"
+                 "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
+                 "            let pending_count = self.pending.len();\n"
+                 "            if let Some(frame) = self.pending.front_mut() {\n"
+                 "                let now = self.watchdog_state.graph_now();\n"
+                 "                if frame\n"
+                 "                    .deadline\n"
+                 "                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "                {\n"
+                 "                    return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                        frame,\n"
+                 "                        self.local.manifest(),\n"
+                 "                        now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                        frame.deadline.stalled(now),\n"
+                 "                        pending_count,\n"
+                 "                    )));\n"
+                 "                }\n"
+                 "            }\n"
+                 "            return Ok(None);\n"
+                 "        };",
+                 "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        let pending_count = self.pending.len();\n"
+                 "        if let Some(frame) = self.pending.front_mut() {\n"
+                 "            let now = self.watchdog_state.graph_now();\n"
+                 "            if frame\n"
+                 "                .deadline\n"
+                 "                .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)\n"
+                 "            {\n"
+                 "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                 "                    frame,\n"
+                 "                    self.local.manifest(),\n"
+                 "                    now.saturating_duration_since(frame.deadline.dispatched),\n"
+                 "                    frame.deadline.stalled(now),\n"
+                 "                    pending_count,\n"
+                 "                )));\n"
+                 "            }\n"
+                 "        }\n"
+                 "        if let Some(completion) = self.local.poll()? {\n"
+                 "            protocol::record_local_completion(&mut self.pending, completion)?;\n"
+                 "        }\n"
+                 "        self.drain_peer_replies()?;\n"
+                 "        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {\n"
+                 "            return Ok(None);\n"
+                 "        };",
+                 "already-completed front frame must not time out"),
             ])
             check_mutations(
                 cargo,
@@ -1313,7 +1382,10 @@ def main():
                 "scheduler::cache_memory::tests::shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit",
                 [
                     ("snapshot quote skips writable_page_limit on pure paged-KV shared host",
-                     "            let page_pressure = self.available_pages < keep_pages\n                && (!scheduler.snapshot_pages.is_empty() || scheduler.has_shared_host_kv());",
+                     "            let page_pressure = self.available_pages < keep_pages\n"
+                     "                && (!scheduler.snapshot_pages.is_empty()\n"
+                     "                    || scheduler.has_shared_host_kv()\n"
+                     "                    || scheduler.balloon_hole_start < scheduler.balloon_hole_end);",
                      "            let page_pressure =\n                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;",
                      "pure paged-KV shared-host snapshot quote must evict writable VRAM victim, not host-VMM"),
                 ],
@@ -1536,8 +1608,9 @@ def main():
                 ],
             )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
-                ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
-                 "_capacity: None,\n                admission: admitted,",
+                ("unread response admission",
+                 "_capacity: Some(capacity.clone()),\n                _handoff_pipeline: None,\n                admission: admitted,",
+                 "_capacity: None,\n                _handoff_pipeline: None,\n                admission: admitted,",
                  "retained output lost its admission reservation"),
                 ("unfinished producer admission", "_capacity: Some(capacity.clone()),\n                arrival_ns:",
                  "_capacity: None,\n                arrival_ns:",
@@ -1769,6 +1842,61 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::image_slot_release_waits_for_the_last_committed_fence",
+                [
+                    ("image slot release ignores completed fence",
+                     "            if through <= fence {\n"
+                     "                self.free_image_slots.insert(slot);",
+                     "            if true {\n"
+                     "                self.free_image_slots.insert(slot);",
+                     "image slot must stay unavailable until its last-use fence completes"),
+                    ("image slot release drops last-use fence",
+                     "        self.image_slot.take().map(|slot| (slot, self.last_use))",
+                     "        self.image_slot.take().map(|slot| (slot, Fence(0)))",
+                     "image slot must stay unavailable until its last-use fence completes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::pending_image_release_keeps_resources_in_flight_until_fence",
+                [
+                    ("pending image release omitted from in-flight resources",
+                     "            || !self.pending_image_releases.is_empty()\n",
+                     "",
+                     "a pending image release must count as an in-flight resource"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::final_conditioned_feature_consumption_releases_image_slot_before_prompt_end",
+                [
+                    ("image slot release ignores conditioned end",
+                     "                .is_some_and(|window| self.consumed_tokens >= window.conditioned_end as u64)",
+                     "                .is_some()",
+                     "image slot must be retained until the conditioned span is consumed"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::multi_window_conditioned_prompt_retains_image_slot_until_final_window_features",
+                [
+                    ("image slot released before final conditioned window",
+                     "            && self.conditioned_windows.len() == 1\n"
+                     "            && self.vision_patches.is_empty()",
+                     "            && self.vision_patches.is_empty()",
+                     "image slot must be retained until every conditioned window is consumed"),
+                    ("conditioned end covers only the first image of a window",
+                     "            window.2 = window.2.max(input.token_span.end);\n",
+                     "",
+                     "image slot must be retained until every conditioned window is consumed"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/scheduler/policy.rs",
                 "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
                 [
@@ -1875,7 +2003,7 @@ def main():
                      "                        && *slot\n"
                      "                    {\n"
                      "                        *slot = false;\n"
-                     "                        if (page as usize) < self.scheduler.writable_page_limit() {\n"
+                     "                        if (page as usize) < self.scheduler.writable_page_id_end() {\n"
                      "                            self.available_pages -= 1;\n"
                      "                        }\n"
                      "                    }",
@@ -1923,10 +2051,8 @@ def main():
                      "                }",
                      "released snapshot-aliased page must return directly to free_pages"),
                     ("reserved aliased page retained in free_pages",
-                     "                self.remove_free_page(PageId(page));\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
-                     "                let _ = page;\n"
-                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                self.remove_free_page(PageId(page));\n",
+                     "",
                      "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
@@ -2099,6 +2225,298 @@ def main():
                      "                        return Err(error);\n"
                      "                    }",
                      "peer must exit to abandon immediately when wake tuning fails undrained"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_resize_kv_mismatched_reply_or_downward_align_poisons_coordinator",
+                [
+                    ("coordinator accepts downward KV cache alignment from peer",
+                     "                        if aligned < target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} aligned KV cache target {target_pages} downward to {aligned}\",\n"
+                     "                                index + 1\n"
+                     "                            )));\n"
+                     "                        }",
+                     "                        if false && aligned < target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} aligned KV cache target {target_pages} downward to {aligned}\",\n"
+                     "                                index + 1\n"
+                     "                            )));\n"
+                     "                        }",
+                     "coordinator must poison when a peer aligns KV cache target downward"),
+                    ("coordinator accepts mismatched active_device_pages from peer resize",
+                     "                        if outcome.active_device_pages != target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} resized KV cache to {} pages instead of expected {target_pages}\",\n"
+                     "                                index + 1,\n"
+                     "                                outcome.active_device_pages\n"
+                     "                            )));\n"
+                     "                        }",
+                     "                        if false && outcome.active_device_pages != target_pages {\n"
+                     "                            return self.poison(invalid(format!(\n"
+                     "                                \"rank {} resized KV cache to {} pages instead of expected {target_pages}\",\n"
+                     "                                index + 1,\n"
+                     "                                outcome.active_device_pages\n"
+                     "                            )));\n"
+                     "                        }",
+                     "coordinator must poison when a peer reports active_device_pages != target_pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_resize_kv_partial_grow_oom_rolls_back_and_keeps_coordinator_healthy",
+                [
+                    ("partial peer grow OOM skips rolling back already-resized peers",
+                     "            if !resized_peers.is_empty()\n"
+                     "                && let Err(rb_err) =\n"
+                     "                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)",
+                     "            if false && !resized_peers.is_empty()\n"
+                     "                && let Err(rb_err) =\n"
+                     "                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)",
+                     "peer 1 must roll back to 24 pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::parallel_poll_ranks_harvests_completed_frame_past_timeout_and_refuses_expired_commit",
+                [
+                    ("parallel poll_ranks enforces deadline before draining completions",
+                     "        if let Some(completion) = self.local.poll()? {",
+                     "        if let Some(frame) = self.pending.front() {\n"
+                     "            let now = self.watchdog_state.graph_now();\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) {\n"
+                     "                return Err(invalid(protocol::format_completion_deadline_error(\n"
+                     "                    frame,\n"
+                     "                    self.local.manifest(),\n"
+                     "                    now.saturating_duration_since(frame.progress.deadline.dispatched),\n"
+                     "                    frame.progress.deadline.stalled(now),\n"
+                     "                    self.pending.len(),\n"
+                     "                )));\n"
+                     "            }\n"
+                     "        }\n"
+                     "        if let Some(completion) = self.local.poll()? {",
+                     "already-completed frame must be harvested after host pause"),
+                    ("parallel poll_ranks commits expired uncommitted frame",
+                     "            if !frame.completions.iter().all(Option::is_some)\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
+                     "            {\n"
+                     "                break;\n"
+                     "            }",
+                     "            if false {\n"
+                     "                break;\n"
+                     "            }",
+                     "expired uncommitted frame must not launch rank 0"),
+                    ("parallel poll_ranks commits tail behind expired incomplete head",
+                     "            if !frame.completions.iter().all(Option::is_some)\n"
+                     "                && frame.progress.deadline.expired(now, self.timeout)\n"
+                     "            {\n"
+                     "                break;\n"
+                     "            }\n"
+                     "            if frame.committed { continue; }\n"
+                     "            if !protocol::ready_to_commit(frame) { break; }",
+                     "            if frame.committed { continue; }\n"
+                     "            if !protocol::ready_to_commit(frame) { break; }\n"
+                     "            if frame.progress.deadline.expired(now, self.timeout) { break; }",
+                     "rank 0 must not launch Fence(2) behind expired incomplete Fence(1)"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::balloon_shrink_withholds_hole_snapshots_from_selection_and_restores_them_on_grow",
+                [
+                    ("balloon shrink leaves hole snapshots free",
+                     "        self.rebalance_ballooned_snapshots();\n"
+                     "        self.recompute_free_device_pages();\n"
+                     "        Ok(parked)",
+                     "        self.recompute_free_device_pages();\n"
+                     "        Ok(parked)",
+                     "free hole snapshots must be withheld when the shrink begins"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::snapshot_aliases_shared_after_balloon_shrink_withhold_rows_inside_the_hole",
+                [
+                    ("shared snapshot aliases ignore an existing hole",
+                     "        self.snapshot_pages = ranges.to_vec();\n"
+                     "        self.rebalance_ballooned_snapshots();\n",
+                     "        self.snapshot_pages = ranges.to_vec();\n",
+                     "snapshots aliasing an existing hole must be withheld"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::empty_balloon_hole_never_withholds_snapshots_spanning_its_boundary",
+                [
+                    ("empty balloon hole withholds spanning snapshots",
+                     "        self.balloon_hole_start < self.balloon_hole_end\n"
+                     "            && self\n"
+                     "                .snapshot_pages\n",
+                     "        self\n"
+                     "                .snapshot_pages\n",
+                     "an empty balloon hole must not withhold snapshots"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/sleep.rs",
+                "runtime_core::sleep::tests::balloon_plan_keeps_chunks_aliasing_snapshot_rows_without_kv_conflicts_mapped",
+                [
+                    ("balloon plan unmaps snapshot rows without KV conflicts",
+                     "            if unmappable_aliases\n"
+                     "                && aliased_rows_withheld\n",
+                     "            if unmappable_aliases\n",
+                     "aliases a snapshot row the scheduler would never withhold"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::balloon_snapshot_holder_eviction_retires_leaf_and_branching_holders_but_keeps_pinned_ones",
+                [
+                    ("released hole snapshot returns to the free set",
+                     "        let released = if self.snapshot_touches_balloon_hole(id) {",
+                     "        let released = if false {",
+                     "a released hole snapshot must be withheld"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::balloon_snapshot_quotes_and_projections_never_reuse_rows_released_into_the_hole",
+                [
+                    ("snapshot quote pool reuses hole snapshots",
+                     "            if self.scheduler.snapshot_touches_balloon_hole(snapshot) {\n"
+                     "                self.parked_snapshots += 1;\n"
+                     "            } else {\n"
+                     "                self.free_snapshots.insert(snapshot);\n"
+                     "            }\n"
+                     "            if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {\n"
+                     "                for page in range.clone() {\n"
+                     "                    self.refs[page as usize] -= 1;\n"
+                     "                    if self.refs[page as usize] == 0\n"
+                     "                        && !self.scheduler.is_ballooned_page(PageId(page))\n",
+                     "            self.free_snapshots.insert(snapshot);\n"
+                     "            if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {\n"
+                     "                for page in range.clone() {\n"
+                     "                    self.refs[page as usize] -= 1;\n"
+                     "                    if self.refs[page as usize] == 0\n",
+                     "a quote must not reuse a snapshot released into the hole"),
+                    ("pending projection offers retiring hole snapshots",
+                     "            scratch\n"
+                     "                .retiring_snapshots\n"
+                     "                .retain(|&id| !self.snapshot_touches_balloon_hole(id));\n",
+                     "",
+                     "a retiring hole snapshot must not satisfy a projection"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::balloon_hole_in_two_tier_pool_keeps_host_tier_pages_writable_for_snapshot_selection",
+                [
+                    ("snapshot selection bounds page IDs by writable capacity",
+                     "            keep_pages,\n"
+                     "            1,\n"
+                     "            self.writable_page_id_end(),\n",
+                     "            keep_pages,\n"
+                     "            1,\n"
+                     "            self.writable_page_capacity(),\n",
+                     "free host-tier pages above the hole must count toward snapshot keep pages"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::shared_host_kv_projection_counts_active_device_pages_above_a_non_terminal_balloon_hole",
+                [
+                    ("shared host-VMM projection bounds page IDs by writable capacity",
+                     "        let writable_available = if self.has_shared_host_kv() {\n"
+                     "            let limit = self.writable_page_id_end().min(scratch.available.len());\n",
+                     "        let writable_available = if self.has_shared_host_kv() {\n"
+                     "            let limit = self.writable_page_capacity().min(scratch.available.len());\n",
+                     "retiring active device pages above the hole must count as writable"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::tests::reclaim_fits_never_counts_checkpoint_pages_released_into_the_balloon_hole",
+                [
+                    ("reclaim walk counts released balloon-hole pages",
+                     "                    found_pages += released.iter().filter(|&&page| writable.contains(page)).count();\n",
+                     "                    found_pages += released.iter().filter(|&&page| page.0 < writable.end).count();\n",
+                     "evicting a checkpoint whose pages lie in the hole frees no writable page"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_balloon_shrink_retires_checkpoints_whose_snapshot_rows_alias_the_hole",
+                [
+                    ("balloon drain skips snapshot holder eviction",
+                     "                let (holders, holder_pages) = self\n"
+                     "                    .scheduler\n"
+                     "                    .evict_balloon_snapshot_holders_range(target_hole_start, hole_end)?;",
+                     "                let (holders, holder_pages) = (0usize, 0usize);",
+                     "timed out draining upper KV pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_multi_host_balloon_active_page_divergence_poisons_and_clears_health",
+                [
+                    ("resolve_cluster_balloon_geometry ignores live active_device_pages divergence",
+                     "            if peer.active_device_pages != local.active_device_pages {\n"
+                     "                let err = Error::execution(",
+                     "            if false && peer.active_device_pages != local.active_device_pages {\n"
+                     "                let err = Error::execution(",
+                     "live active_device_pages divergence must fail closed with Error::Execution"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_multi_host_balloon_rank0_oom_rolls_back_peers_and_incompatibilities_fail_closed",
+                [
+                    ("rank 0 admission rejection skips rolling back peers after peer resize",
+                     "                        if let Err(rb_err) = executor\n"
+                     "                            .rollback_kv_peers(previous, std::time::Duration::from_secs(120))",
+                     "                        if let Err(rb_err) = Ok::<(), Error>(())",
+                     "diverged from rank 0"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_multi_host_sync_cache_capacity_retries_after_in_flight_work_drains_and_propagates_poison",
+                [
+                    ("maybe_retry_cache_capacity_sync skips clearing worker_health on fatal error",
+                     "        if result\n"
+                     "            .as_ref()\n"
+                     "            .err()\n"
+                     "            .is_some_and(|error| matches!(error, Error::Execution(_)))\n"
+                     "            && let Some(health) = self.worker_health\n"
+                     "        {\n"
+                     "            health.store(false, Ordering::Release);\n"
+                     "        }",
+                     "        if false && result\n"
+                     "            .as_ref()\n"
+                     "            .err()\n"
+                     "            .is_some_and(|error| matches!(error, Error::Execution(_)))\n"
+                     "            && let Some(health) = self.worker_health\n"
+                     "        {\n"
+                     "            health.store(false, Ordering::Release);\n"
+                     "        }",
+                     "fatal deferred sync must clear worker health"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

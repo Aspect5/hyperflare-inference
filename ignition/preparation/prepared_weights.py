@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import threading
 from types import MappingProxyType
 from typing import Any
 
@@ -321,6 +322,7 @@ class RankWeightCatalog:
     views: Mapping[str, PreparedWeightViewSpec]
     unavailable: frozenset[str]
     external_extents: tuple[Mapping[str, Any], ...] = ()
+    tuning_graphs: frozenset[str] = frozenset()
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> RankWeightCatalog:
@@ -341,12 +343,14 @@ class RankWeightCatalog:
         if overlap:
             raise ValueError(f"PreparedWeightCatalog names appear in both views and unavailable: {sorted(overlap)}")
         extents = tuple(MappingProxyType(dict(ext)) for ext in raw.get("external_extents", ()))
+        tuning_graphs = frozenset(str(name) for name in raw.get("tuning_graphs", ()))
         return cls(
             rank=int(raw["rank"]),
             version=version,
             views=MappingProxyType(views),
             unavailable=unavailable,
             external_extents=extents,
+            tuning_graphs=tuning_graphs,
         )
 
     def get(self, name: str) -> PreparedWeightViewSpec | None:
@@ -529,6 +533,7 @@ class PreparedCoreSource:
         rank: int | None = None,
         load_payloads: bool = True,
         load_ranks: bool = True,
+        verify_payloads: bool | None = None,
     ) -> PreparedWeightImporter:
         return PreparedWeightImporter.open(
             self.source,
@@ -537,7 +542,7 @@ class PreparedCoreSource:
             deployment=self.deployment,
             tensor_parallel=self.tensor_parallel,
             rank=rank,
-            verify_payloads=self.verify_payloads,
+            verify_payloads=self.verify_payloads if verify_payloads is None else verify_payloads,
             allow_initial_state=self.allow_initial_state,
             load_payloads=load_payloads,
             load_ranks=load_ranks,
@@ -603,6 +608,10 @@ class PreparedWeightImporter:
         self._open_rank = open_rank
         self._load_payloads = bool(load_payloads)
         self._load_ranks = bool(load_ranks)
+        self._engram_manifest: Mapping[str, Any] | None = None
+        self._engram_manifest_loaded = False
+        self._asset_cache: dict[str, bytes] = {}
+        self._asset_cache_lock = threading.Lock()
         self._closed = False
         self._catalogs: dict[int, RankWeightCatalog] = {
             int(rank_entry["rank"]): RankWeightCatalog.from_dict(rank_entry)
@@ -657,34 +666,42 @@ class PreparedWeightImporter:
             load_ranks=bool(load_ranks),
             expected_envelope_digest=expected_envelope_digest,
         )
-        metadata = json.loads(native.metadata())
-        envelope_digest = str(metadata["envelope_digest"])
-        if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
-            native.close()
-            raise ValueError(
-                f"reopened core envelope digest {envelope_digest} does not match expected "
-                f"{expected_envelope_digest}"
+        try:
+            metadata = json.loads(native.metadata())
+            envelope_digest = str(metadata["envelope_digest"])
+            if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
+                raise ValueError(
+                    f"reopened core envelope digest {envelope_digest} does not match expected "
+                    f"{expected_envelope_digest}"
+                )
+            anchored_source = str(Path(metadata["source_path"]).resolve())
+            anchored_cache = None if cache_path is None else cache_path.resolve()
+            spec = PreparedCoreSource(
+                source=anchored_source,
+                profiles=normalized_profiles,
+                cache=anchored_cache,
+                deployment=metadata["deployment_id"],
+                tensor_parallel=int(metadata["tensor_parallel"]),
+                verify_payloads=bool(verify_payloads),
+                allow_initial_state=bool(allow_initial_state),
+                expected_envelope_digest=envelope_digest,
             )
-        anchored_source = str(Path(metadata["source_path"]).resolve())
-        anchored_cache = None if cache_path is None else cache_path.resolve()
-        spec = PreparedCoreSource(
-            source=anchored_source,
-            profiles=normalized_profiles,
-            cache=anchored_cache,
-            deployment=metadata["deployment_id"],
-            tensor_parallel=int(metadata["tensor_parallel"]),
-            verify_payloads=bool(verify_payloads),
-            allow_initial_state=bool(allow_initial_state),
-            expected_envelope_digest=envelope_digest,
-        )
-        return cls(
-            native,
-            spec,
-            metadata,
-            open_rank=rank,
-            load_payloads=load_payloads,
-            load_ranks=load_ranks,
-        )
+            return cls(
+                native,
+                spec,
+                metadata,
+                open_rank=rank,
+                load_payloads=load_payloads,
+                load_ranks=load_ranks,
+            )
+        except BaseException as exc:
+            try:
+                native.close()
+            except Exception as close_exc:
+                exc.add_note(
+                    f"cleanup close() failed after open() error: {type(close_exc).__name__}: {close_exc}"
+                )
+            raise
 
     def __reduce__(self):
         self._ensure_open()
@@ -698,10 +715,12 @@ class PreparedWeightImporter:
             raise RuntimeError("PreparedWeightImporter has been closed")
 
     def close(self) -> None:
-        if not self._closed and self._native is not None:
-            self._native.close()
+        native = self._native
+        was_closed = self._closed
         self._native = None
         self._closed = True
+        if not was_closed and native is not None:
+            native.close()
 
     def __enter__(self) -> PreparedWeightImporter:
         self._ensure_open()
@@ -775,6 +794,16 @@ class PreparedWeightImporter:
     def engram(self) -> Mapping[str, Any] | None:
         engram = self._metadata.get("engram")
         return None if engram is None else MappingProxyType(dict(engram))
+
+    def engram_manifest(self) -> Mapping[str, Any] | None:
+        """Return resolved on-disk Engram table spans for core-backed rebuilds, or None."""
+        self._ensure_open()
+        if not self._engram_manifest_loaded:
+            getter = getattr(self._native, "engram_manifest", None)
+            raw = None if getter is None else getter()
+            self._engram_manifest = None if raw is None else json.loads(raw)
+            self._engram_manifest_loaded = True
+        return self._engram_manifest
 
     @property
     def assets(self) -> Mapping[str, Mapping[str, Any]]:
@@ -1021,9 +1050,16 @@ class PreparedWeightImporter:
         return result
 
     def read_asset(self, name: str) -> bytes:
-        """Read and SHA-256 verify one signed frontend asset from the core."""
+        """Read and SHA-256 verify one signed frontend asset from the core (cached after first read)."""
         self._ensure_open()
-        return bytes(self._native.read_asset(name))
+        with self._asset_cache_lock:
+            cached = self._asset_cache.get(name)
+            if cached is not None:
+                return cached
+        raw = bytes(self._native.read_asset(name))
+        with self._asset_cache_lock:
+            self._asset_cache.setdefault(name, raw)
+            return self._asset_cache[name]
 
     def materialize_assets(self, directory: Path | str) -> dict[str, dict[str, Any]]:
         """Write signed frontend assets to `directory` and return `runtime_assets`-compatible metadata."""

@@ -23,12 +23,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+type ScopeProvider = Arc<dyn Fn() -> Option<super::runtime::PoolScopeInfo> + Send + Sync>;
+
 pub(super) struct ModelCatalog {
     card: Value,
     model_info: Value,
     names: HashSet<String>,
     ollama_model: Value,
     ollama_info: Value,
+    scope_provider: Option<ScopeProvider>,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
@@ -159,6 +162,7 @@ impl ModelCatalog {
             flare.insert("resolutions".into(), json!(resolutions));
             flare.insert("default_resolution".into(), json!(default_resolution));
             flare.insert("image_editing".into(), json!(capabilities.image_editing));
+            flare.insert("preview_images".into(), json!(capabilities.preview_images));
         }
         if produces_video {
             let video_variants: Vec<Value> = capabilities
@@ -188,6 +192,12 @@ impl ModelCatalog {
             flare.insert("default_video_size".into(), json!(default_video_size));
             flare.insert("default_video_seconds".into(), json!(default_video_seconds));
             flare.insert("video_i2v".into(), json!(capabilities.image_editing));
+        }
+        if let Some(dim) = capabilities.embedding_dim {
+            flare.insert("embedding_dim".into(), json!(dim));
+        }
+        if let Some(dim) = capabilities.score_dim {
+            flare.insert("score_dim".into(), json!(dim));
         }
         if let Some(bounds) = capabilities.iteration_bounds {
             flare.insert(
@@ -244,7 +254,10 @@ impl ModelCatalog {
             }],
             "flare": flare_metadata,
         });
-        let mode = if produces_text {
+        let dedicated_transcription = capabilities.is_dedicated_audio_transcription();
+        let mode = if dedicated_transcription {
+            "audio_transcription"
+        } else if produces_text {
             "chat"
         } else if produces_image {
             "image_generation"
@@ -252,11 +265,15 @@ impl ModelCatalog {
             "video_generation"
         } else if capabilities.serves_audio_speech() {
             "audio_speech"
+        } else if capabilities.serves_embeddings() {
+            "embedding"
+        } else if capabilities.serves_rerank() {
+            "rerank"
         } else {
             "chat"
         };
         let mut supported_endpoints = Vec::new();
-        if produces_text {
+        if produces_text && !dedicated_transcription {
             supported_endpoints.extend([
                 "/v1/chat/completions",
                 "/v1/responses",
@@ -276,6 +293,19 @@ impl ModelCatalog {
         if capabilities.serves_audio_speech() {
             supported_endpoints.push("/v1/audio/speech");
             supported_endpoints.push("/v1/audio/voices");
+        }
+        if capabilities.serves_embeddings() {
+            supported_endpoints.push("/v1/embeddings");
+        }
+        if capabilities.serves_rerank() {
+            supported_endpoints.push("/v1/rerank");
+            supported_endpoints.push("/rerank");
+        }
+        if capabilities.serves_audio_transcription() {
+            supported_endpoints.push("/v1/audio/transcriptions");
+        }
+        if capabilities.serves_audio_translation() {
+            supported_endpoints.push("/v1/audio/translations");
         }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
@@ -318,7 +348,7 @@ impl ModelCatalog {
             "model_info": Value::Object(info_fields),
         });
         let mut ollama_capabilities = Vec::new();
-        if produces_text {
+        if produces_text && !dedicated_transcription {
             ollama_capabilities.push("completion");
         }
         if accepts_image {
@@ -338,6 +368,18 @@ impl ModelCatalog {
         }
         if capabilities.serves_audio_speech() {
             ollama_capabilities.push("audio_speech");
+        }
+        if capabilities.serves_embeddings() {
+            ollama_capabilities.push("embedding");
+        }
+        if capabilities.serves_rerank() {
+            ollama_capabilities.push("rerank");
+        }
+        if capabilities.serves_audio_transcription() {
+            ollama_capabilities.push("audio_transcription");
+        }
+        if capabilities.serves_audio_translation() {
+            ollama_capabilities.push("audio_translation");
         }
         let details = json!({
             "parent_model": "",
@@ -374,7 +416,16 @@ impl ModelCatalog {
             names,
             ollama_model,
             ollama_info,
+            scope_provider: None,
         }
+    }
+
+    pub(super) fn with_scope_provider(
+        mut self,
+        provider: impl Fn() -> Option<super::runtime::PoolScopeInfo> + Send + Sync + 'static,
+    ) -> Self {
+        self.scope_provider = Some(Arc::new(provider));
+        self
     }
 
     pub(super) fn accepts(&self, name: &str) -> bool {
@@ -499,7 +550,25 @@ async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
 }
 
 async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"data": [&catalog.model_info]}))
+    let mut entry = catalog.model_info.clone();
+    if let Some(provider) = catalog.scope_provider.clone()
+        && let Ok(Some(scope)) = tokio::task::spawn_blocking(move || provider()).await
+        && let Some(object) = entry.as_object_mut()
+    {
+        object.insert(
+            "flare".into(),
+            json!({
+                "selene": {
+                    "attached": scope.selene_attached,
+                    "ready": scope.selene_ready,
+                    "scope_id": scope.selene_scope_id.as_ref().map(|id| super::prefill_grpc::format_hex(id)),
+                    "offload_identity": scope.offload_identity.as_ref().map(|id| super::prefill_grpc::format_hex(id)),
+                    "compression": super::prefill_grpc::compression_label(scope.compression),
+                }
+            }),
+        );
+    }
+    Json(json!({"data": [entry]}))
 }
 
 pub(super) fn model_not_found_body(model: &str) -> Value {
@@ -993,7 +1062,10 @@ mod tests {
             preview_images: false,
             image_outputs: vec![],
             audio_outputs: vec![],
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
+            transcription: None,
             video_outputs: vec![crate::model::VideoOutputVariant {
                 graph_name: "decode_720p".into(),
                 graph_index: 2,
@@ -1071,5 +1143,76 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "video_generation"));
+    }
+
+    #[test]
+    fn dedicated_transcription_core_advertises_audio_transcription_mode_without_chat_routes() {
+        let mut model = config();
+        model.contract.frontend.assistant_marker.clear();
+        let caps = CoreCapabilities {
+            input_modalities: vec![Modality::Text, Modality::Audio],
+            output_modalities: vec![Modality::Text],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
+            transcription: Some(crate::model::TranscriptionCapabilities {
+                has_transcription: true,
+                has_translation: true,
+                binds_language_index: false,
+                dedicated: true,
+            }),
+            iteration_bounds: None,
+            embedding_dim: None,
+            score_dim: None,
+        };
+        let dedicated = ModelCatalog::new(&model, &caps, &[], None);
+        assert_eq!(
+            dedicated.model_info["model_info"]["mode"],
+            "audio_transcription"
+        );
+        assert_eq!(
+            dedicated.model_info["model_info"]["supported_endpoints"],
+            json!(["/v1/audio/transcriptions", "/v1/audio/translations"])
+        );
+        let dedicated_ollama = dedicated.ollama_info["capabilities"].as_array().unwrap();
+        assert!(!dedicated_ollama.iter().any(|v| v == "completion"));
+        assert!(dedicated_ollama.iter().any(|v| v == "audio_transcription"));
+        assert!(dedicated_ollama.iter().any(|v| v == "audio_translation"));
+
+        // Translation-only dedicated core advertises only /v1/audio/translations.
+        let mut translate_only_caps = caps.clone();
+        translate_only_caps.transcription.as_mut().unwrap().has_transcription = false;
+        let translate_only = ModelCatalog::new(&model, &translate_only_caps, &[], None);
+        assert_eq!(
+            translate_only.model_info["model_info"]["supported_endpoints"],
+            json!(["/v1/audio/translations"])
+        );
+        let translate_ollama = translate_only.ollama_info["capabilities"].as_array().unwrap();
+        assert!(!translate_ollama.iter().any(|v| v == "audio_transcription"));
+        assert!(translate_ollama.iter().any(|v| v == "audio_translation"));
+
+        // Hybrid chat+ASR core with nonempty assistant_marker keeps mode="chat" and chat routes.
+        model.contract.frontend.assistant_marker = "<|im_start|>assistant\n".into();
+        let mut hybrid_caps = caps;
+        hybrid_caps.transcription.as_mut().unwrap().dedicated = false;
+        let hybrid = ModelCatalog::new(&model, &hybrid_caps, &[], None);
+        assert_eq!(hybrid.model_info["model_info"]["mode"], "chat");
+        let endpoints = hybrid.model_info["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap();
+        assert!(endpoints.iter().any(|v| v == "/v1/chat/completions"));
+        assert!(endpoints.iter().any(|v| v == "/v1/completions"));
+        assert!(endpoints.iter().any(|v| v == "/v1/audio/transcriptions"));
+        assert!(endpoints.iter().any(|v| v == "/v1/audio/translations"));
+        assert!(hybrid.ollama_info["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "completion"));
     }
 }

@@ -1366,6 +1366,7 @@ pub(super) async fn create(
         total_steps: decoded.total_steps,
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
+        partial_images: 0,
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -1534,12 +1535,12 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_)) => {
+            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. } | DiffusionEvent::CompletedAudio(_)) => {
                 fail_job_blocking(
                     store,
                     id,
                     "server_error",
-                    "video generation received unexpected image output".to_owned(),
+                    "video generation received unexpected non-video output".to_owned(),
                     deleted,
                 )
                 .await;
@@ -1881,7 +1882,7 @@ pub(super) async fn content(
                     let to_read = remaining.min(VIDEO_STREAM_CHUNK_BYTES as u64) as usize;
                     let read_res = tokio::task::spawn_blocking(move || {
                         let mut buf = vec![0u8; to_read];
-                        let n = f.read(&mut buf)?;
+                        let n = read_chunk_retrying_eintr(&mut f, &mut buf)?;
                         buf.truncate(n);
                         Ok::<_, std::io::Error>((f, buf))
                     })
@@ -1921,6 +1922,15 @@ pub(super) async fn content(
     }
 }
 
+fn read_chunk_retrying_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1936,7 +1946,10 @@ mod tests {
             preview_images: false,
             image_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
+            transcription: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),
@@ -2403,6 +2416,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2968,6 +2982,7 @@ mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: CoreParameters::default(),
+                partial_images: 0,
             }])
             .unwrap();
         let generation = gens.pop().unwrap();
@@ -3155,6 +3170,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let idle_state = state.clone();
@@ -3265,5 +3281,31 @@ mod tests {
             assert!(is_valid_video_id(&id));
             assert!(seen.insert(id));
         }
+    }
+
+    #[test]
+    fn read_chunk_retrying_eintr_continues_past_interrupted_reads() {
+        struct FlakyReader<'a> {
+            interrupts: usize,
+            inner: std::io::Cursor<&'a [u8]>,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let mut reader = FlakyReader {
+            interrupts: 3,
+            inner: std::io::Cursor::new(b"mp4-video-chunk"),
+        };
+        let mut buf = [0u8; 32];
+        let n = read_chunk_retrying_eintr(&mut reader, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"mp4-video-chunk");
+        assert_eq!(reader.interrupts, 0);
     }
 }

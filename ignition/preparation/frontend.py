@@ -45,6 +45,7 @@ IMAGE_PROFILES = frozenset({
     "mimo",
     "area_budget",
     "max_side_patch_merge",
+    "sliced_canvas",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -162,7 +163,11 @@ def tokenizer_settings(config, *, encode_only: bool = False):
 def _expected(config, values, label):
     for key, expected in values.items():
         value = config.get(key)
-        if value != expected or (type(expected) in (bool, int) and type(value) is not type(expected)):
+        if (
+            value != expected
+            or (type(expected) in (bool, int) and type(value) is not type(expected))
+            or (type(expected) is float and (isinstance(value, bool) or not isinstance(value, (int, float))))
+        ):
             raise ValueError(f"unsupported {label} {key}")
 
 
@@ -293,6 +298,82 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
             raise ValueError("max_side_patch_merge image tokens must be distinct")
         result.update(tokens)
         return result
+    if profile == "sliced_canvas":
+        expected_keys = {
+            "patch_size",
+            "spatial_merge_size",
+            "scale_resolution",
+            "max_slice_nums",
+            "position_grid_size",
+            "image_mean",
+            "image_std",
+            "placeholder_text",
+            "image_token",
+            "image_start_token",
+            "image_end_token",
+            "slice_start_token",
+            "slice_end_token",
+            "image_id_start_token",
+            "image_id_end_token",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported sliced_canvas image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        spatial_merge_size = payload["spatial_merge_size"]
+        if type(spatial_merge_size) is not int or spatial_merge_size not in (2, 4):
+            raise ValueError("unsupported image processor spatial_merge_size")
+        scale_resolution = payload["scale_resolution"]
+        if type(scale_resolution) is not int or not patch_size * spatial_merge_size <= scale_resolution <= 16384:
+            raise ValueError("unsupported image processor scale_resolution")
+        max_slice_nums = payload["max_slice_nums"]
+        if type(max_slice_nums) is not int or not 1 <= max_slice_nums <= 16:
+            raise ValueError("unsupported image processor max_slice_nums")
+        position_grid_size = payload["position_grid_size"]
+        if type(position_grid_size) is not int or not 1 <= position_grid_size <= 256:
+            raise ValueError("unsupported image processor position_grid_size")
+        result = {
+            "patch_size": patch_size,
+            "spatial_merge_size": spatial_merge_size,
+            "scale_resolution": scale_resolution,
+            "max_slice_nums": max_slice_nums,
+            "position_grid_size": position_grid_size,
+        }
+        for key in ("image_mean", "image_std"):
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                    or (key == "image_std" and any(v <= 0 for v in values))):
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = [float(v) for v in values]
+        placeholder_text = payload["placeholder_text"]
+        if not isinstance(placeholder_text, str) or not placeholder_text:
+            raise ValueError("unsupported image processor placeholder_text")
+        result["placeholder_text"] = placeholder_text
+        core_token_keys = (
+            "image_token",
+            "image_start_token",
+            "image_end_token",
+            "slice_start_token",
+            "slice_end_token",
+        )
+        tokens: dict[str, str] = {}
+        for key in core_token_keys:
+            value = payload[key]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"unsupported image processor {key}")
+            tokens[key] = value
+        if len(set(tokens.values())) != len(core_token_keys):
+            raise ValueError("sliced_canvas image and slice delimiter tokens must be distinct")
+        id_start = payload["image_id_start_token"]
+        id_end = payload["image_id_end_token"]
+        if not isinstance(id_start, str) or not isinstance(id_end, str) or bool(id_start) != bool(id_end):
+            raise ValueError("sliced_canvas image_id_start_token and image_id_end_token must both be set or both be empty")
+        if id_start and len({*tokens.values(), id_start, id_end}) != len(core_token_keys) + 2:
+            raise ValueError("sliced_canvas image_id delimiter tokens must be distinct")
+        result.update(tokens, image_id_start_token=id_start, image_id_end_token=id_end)
+        return result
     raise ValueError("unsupported image preprocessing profile")
 
 
@@ -400,7 +481,7 @@ _VIDEO_FRAMING_VALUES = frozenset(_VIDEO_FRAMING_NAMES.values())
 
 @dataclass(frozen=True)
 class VideoInputSpec:
-    """Declarative video-input sampling and framing settings for `FrontendSettings.video`."""
+    """Declarative video-input sampling, framing, and optional checkpoint validation settings."""
 
     temporal_patch_size: int
     fps: float
@@ -410,11 +491,47 @@ class VideoInputSpec:
     max_pixels: int
     chunk_frames: int | None = None
     framing: VideoFraming | int | str = VideoFraming.CONTIGUOUS_VIDEO_FRAMING
+    label: str = ""
+    video_processor_key: str | None = None
+    video_processor_fields: Mapping[str, Any] = field(default_factory=dict)
+    video_processor_optional_fields: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not isinstance(self.label, str):
+            raise TypeError("video input spec label must be a string")
+        if self.video_processor_key is not None and not isinstance(self.video_processor_key, str):
+            raise TypeError("video_processor_key must be a string or None")
 
 
-def video_settings(spec: VideoInputSpec | Mapping[str, Any]) -> dict[str, Any]:
+def _validate_video_processor(processor_config: Mapping[str, Any], spec: VideoInputSpec) -> None:
+    needs_video = bool(
+        spec.video_processor_key is not None
+        or spec.video_processor_fields
+        or spec.video_processor_optional_fields
+    )
+    if not needs_video:
+        return
+    if not isinstance(processor_config, Mapping):
+        raise ValueError(f"unsupported {_qualified(spec.label, 'video processor')} fields")
+    video = processor_config if spec.video_processor_key is None else processor_config.get(spec.video_processor_key)
+    if not isinstance(video, Mapping):
+        raise ValueError(f"unsupported {_qualified(spec.label, 'video processor')} fields")
+    if spec.video_processor_fields:
+        _expected(video, spec.video_processor_fields, _qualified(spec.label, "video processor"))
+    if spec.video_processor_optional_fields:
+        present = {key: value for key, value in spec.video_processor_optional_fields.items() if key in video}
+        _expected(video, present, _qualified(spec.label, "video processor"))
+
+
+def video_settings(
+    spec: VideoInputSpec | Mapping[str, Any],
+    *,
+    processor_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Validate and normalize a recipe-declared `FrontendSettings.video` payload."""
     if isinstance(spec, VideoInputSpec):
+        if processor_config is not None:
+            _validate_video_processor(processor_config, spec)
         raw: Mapping[str, Any] = {
             "temporal_patch_size": spec.temporal_patch_size,
             "chunk_frames": spec.temporal_patch_size if spec.chunk_frames is None else spec.chunk_frames,
@@ -551,5 +668,5 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
     if video_spec is not None:
         if image_spec is None:
             raise ValueError("video_spec requires image_spec")
-        result["video"] = video_settings(video_spec)
+        result["video"] = video_settings(video_spec, processor_config=processor_config)
     return result

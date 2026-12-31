@@ -184,6 +184,18 @@ pub enum StoreEvent {
         checkpoint: CheckpointId,
         reason: StoreReason,
     },
+    /// The direct pool handoff put for a disaggregated prefill checkpoint finished.
+    HandoffStored {
+        checkpoint: CheckpointId,
+        key: PrefixKey,
+        result: Result<u64>,
+    },
+    /// A direct pool handoff put encountered transient manager backpressure and
+    /// may be retried after backoff without failing the handoff RPC.
+    HandoffDeferred {
+        checkpoint: CheckpointId,
+        reason: StoreReason,
+    },
     /// The copy-in for an inbound ticket finished; the worker reports it to the scheduler.
     Fetched { key: PrefixKey, result: Result<u64> },
     /// A manager asked this instance to export a GPU checkpoint. The worker
@@ -287,6 +299,18 @@ pub struct StoreStats {
     /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`
     /// (`pool` remains 0).
     pub spill_skipped_unprofitable_bytes: [u64; 2],
+}
+
+/// Options for pushing a GPU checkpoint directly to the shared Selene pool
+/// during disaggregated prefill/decode handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandoffPutOptions {
+    /// Bounded DRAM lease duration in milliseconds (clamped by the manager to
+    /// `0..=MAX_HANDOFF_LEASE_MS`).
+    pub lease_ms: u32,
+    /// When true, store as a volatile consume-once DRAM-only record hidden from
+    /// general lookups and deleted after first consumption or TTL expiry.
+    pub ephemeral: bool,
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
@@ -406,6 +430,13 @@ pub trait HostStore {
     fn pooled(&self) -> bool {
         false
     }
+    /// Authoritative local host-tier residency check when this store owns local
+    /// host tiers (`Some(true)` if a ready host copy exists right now,
+    /// `Some(false)` if absent or backed only by GPU/untracked remote tiers,
+    /// `None` if this store implementation does not report live residency).
+    fn has_confirmed_host_copy(&self, _key: PrefixKey) -> Option<bool> {
+        None
+    }
     /// The worker pinned the checkpoint for `export` and describes its chain.
     /// An error means the store cannot serve the export; the worker unpins.
     fn export_pinned(&mut self, _export: ExportId, _chain: ExportChain) -> Result<()> {
@@ -446,6 +477,35 @@ pub trait HostStore {
     /// Exact row-only lookup (`pages == 0`) for a compacted GPU ancestor `key`
     /// whose complete KV pages remain resident in GPU VRAM.
     fn lookup_row(&mut self, _history: &dyn History, _key: PrefixKey) -> Option<HostHit> {
+        None
+    }
+    /// The 32-byte Selene pool scope identity when attached and bound.
+    fn pool_scope_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Whether the attached Selene pool session is open and ready for handoffs.
+    fn pool_ready(&self) -> bool {
+        false
+    }
+    /// Push a GPU checkpoint directly to the shared Selene pool under a handoff
+    /// lease (and optionally as a volatile consume-once ephemeral record).
+    fn store_handoff(
+        &mut self,
+        _checkpoint: &PublishedCheckpoint,
+        _options: HandoffPutOptions,
+    ) -> Result<StoreOutcome> {
+        Err(crate::Error::new("handoff puts require a pooled store"))
+    }
+    /// Build a direct `SourceId::Manager` restore hit for `[resident, key.consumed_tokens]`
+    /// without a prior `LookupTicket`, cryptographically verifying every granted
+    /// record key against `history` before any device copy.
+    fn direct_manager_hit(
+        &mut self,
+        _history: std::sync::Arc<dyn History + Send + Sync>,
+        _key: PrefixKey,
+        _resident: u64,
+        _ephemeral: bool,
+    ) -> Option<HostHit> {
         None
     }
     /// [`HostStore::lookup_row`] for a request that holds a pool lookup `ticket`.

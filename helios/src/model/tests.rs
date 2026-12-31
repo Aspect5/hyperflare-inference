@@ -5,7 +5,7 @@
  */
 
 use super::contract::*;
-use super::testing::manifest;
+use super::testing::{manifest, mixed_manifest};
 use super::*;
 use crate::{
     cache::Fence,
@@ -1421,83 +1421,6 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
     }
 }
 
-fn mixed_manifest(config: &mut ModelConfig, width: usize) -> crate::execution::ExecutionManifest {
-    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
-    let mut manifest = manifest(config);
-    let address = manifest
-        .buffers
-        .iter()
-        .map(|b| b.address + b.nbytes)
-        .max()
-        .unwrap()
-        .next_multiple_of(8);
-    manifest.buffers.push(BufferDescriptor {
-        name: "prefill_row".into(),
-        address,
-        nbytes: 4,
-        dtype: Dtype::Int32,
-        shape: vec![1],
-        strides: vec![1],
-    });
-    let mut bindings = manifest
-        .graphs
-        .iter()
-        .find(|g| g.kind == GraphKind::Prefill)
-        .unwrap()
-        .input_bindings
-        .clone();
-    bindings.push(InputBinding {
-        buffer_name: "prefill_row".into(),
-        host_offset: manifest.input_frame_bytes,
-        nbytes: 4,
-    });
-    manifest.input_frame_bytes += 8;
-    let prefill = config
-        .contract
-        .graphs
-        .iter()
-        .find(|g| g.kind == GraphOperation::Prefill)
-        .unwrap()
-        .clone();
-    let decode = config
-        .contract
-        .graphs
-        .iter()
-        .find(|g| g.kind == GraphOperation::Decode)
-        .unwrap()
-        .clone();
-    for capacity in [64, 128] {
-        let name = format!("mixed-{capacity}");
-        let mut semantics = prefill.clone();
-        semantics.graph = name.clone();
-        semantics.kind = GraphOperation::Mixed;
-        semantics.pending_token = decode.pending_token.clone();
-        semantics.inputs.push(testing::binding(
-            "prefill_row",
-            ValueSource::PrefillRow,
-            InputIndexing::Scalar,
-            0,
-            -1,
-        ));
-        config.contract.graphs.push(semantics);
-        manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0,
-            packed_token_capacity: 0,
-            output_bindings: vec![],
-            grammar_delivery: false,
-            name,
-            kind: GraphKind::Mixed,
-            sampling_mode: SamplingMode::General,
-            handle: manifest.graphs.len() + 1,
-            batch_capacity: 2,
-            token_capacity: width,
-            prefill_capacity: capacity,
-            estimated_duration_ns: if capacity == 64 { 1 } else { 10_000_000 },
-            input_bindings: bindings.clone(),
-        });
-    }
-    manifest
-}
-
 #[test]
 fn state_transfer_and_resume_upload_fixture() {
     let config = config();
@@ -2201,6 +2124,70 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
     assert_eq!(uploaded, 2 * words * 4, "the failed pack uploaded neither row");
     pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
     assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
+}
+
+#[test]
+fn grammar_mask_cache_invalidates_after_device_cache_reset() {
+    for indexing in [InputIndexing::RequestRow, InputIndexing::ActiveRow] {
+        let (mut config, manifest, scheduler, admissions, mut step) = grammar_packing_fixture();
+        let words = config.contract.vocabulary.div_ceil(32);
+        step.lanes = [0, 3].map(|slot| step.lanes[slot].clone()).into();
+        for graph in &mut config.contract.graphs {
+            for binding in &mut graph.inputs {
+                if binding.buffer == "sampling_grammar_mask" {
+                    binding.indexing = indexing;
+                }
+            }
+        }
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        // First unconstrained pack uploads 0xFF bytes for both rows and caches them.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let initial: usize = inputs
+            .uploads()
+            .iter()
+            .filter(|u| u.buffer == "sampling_grammar_mask")
+            .map(|u| u.bytes.len())
+            .sum();
+        assert_eq!(initial, 2 * words * 4, "{indexing:?}: initial upload");
+        // Second unconstrained pack hits the cache.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        assert!(
+            !inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "sampling_grammar_mask"),
+            "{indexing:?}: cache hit before wake"
+        );
+        // After VMM wake invalidates device caches, the next unconstrained pack re-uploads 0xFF.
+        inputs.invalidate_device_caches();
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let mut reuploaded = 0usize;
+        for upload in inputs
+            .uploads()
+            .into_iter()
+            .filter(|u| u.buffer == "sampling_grammar_mask")
+        {
+            assert!(
+                upload.bytes.iter().all(|&b| b == 0xff),
+                "{indexing:?}: unconstrained re-upload must be all 0xFF"
+            );
+            reuploaded += upload.bytes.len();
+        }
+        assert_eq!(
+            reuploaded,
+            2 * words * 4,
+            "{indexing:?}: wake invalidation must re-upload both unconstrained rows"
+        );
+        // Steady-state caching resumes on the following step.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        assert!(
+            !inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "sampling_grammar_mask"),
+            "{indexing:?}: cache hit after post-wake re-upload"
+        );
+    }
 }
 
 #[test]
@@ -3747,31 +3734,55 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
     assert!(no_lang_cfg.contract.validate(&no_lang_manifest).is_err());
     assert!(validate_prompt_data(&no_lang_cfg, &valid_tokens, &ok_data).is_err());
 
-    // serves_audio_speech and default_streaming_audio_output filter out non-streaming variants.
+    // serves_audio_speech accepts streaming AR and standalone diffusion audio variants,
+    // while ignoring unrecognized non-streaming non-diffusion variants.
     let mut caps = crate::model::CoreCapabilities::from_contract(&cfg.contract, &manifest).unwrap();
     assert!(!caps.serves_audio_speech());
     assert!(caps.default_streaming_audio_output().is_none());
+    assert!(caps.default_diffusion_audio_output().is_none());
     caps.output_modalities.push(crate::model::Modality::Audio);
     caps.audio_outputs.push(crate::model::AudioOutputVariant {
-        graph_name: "diffusion_audio".into(),
+        graph_name: "other_non_streaming".into(),
         graph_index: 0,
+        buffer: "audio_other".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        max_samples_per_step: 64,
+        streaming: false,
+        diffusion: false,
+        patch_tokens: 0,
+        default_variant: true,
+    });
+    assert!(!caps.serves_audio_speech());
+    assert!(caps.default_streaming_audio_output().is_none());
+    assert!(caps.default_diffusion_audio_output().is_none());
+    caps.audio_outputs.push(crate::model::AudioOutputVariant {
+        graph_name: "diffusion_audio".into(),
+        graph_index: 1,
         buffer: "audio_out".into(),
         sample_rate: 48_000,
         channels: 2,
         max_samples_per_step: 64,
         streaming: false,
+        diffusion: true,
+        patch_tokens: 16,
         default_variant: true,
     });
-    assert!(!caps.serves_audio_speech());
+    assert!(caps.serves_audio_speech());
     assert!(caps.default_streaming_audio_output().is_none());
+    let diff_selected = caps.default_diffusion_audio_output().unwrap();
+    assert_eq!(diff_selected.graph_name, "diffusion_audio");
+    assert_eq!(diff_selected.sample_rate, 48_000);
     caps.audio_outputs.push(crate::model::AudioOutputVariant {
         graph_name: "ar_decode".into(),
-        graph_index: 1,
+        graph_index: 2,
         buffer: "ar_audio_out".into(),
         sample_rate: 24_000,
         channels: 1,
         max_samples_per_step: 32,
         streaming: true,
+        diffusion: false,
+        patch_tokens: 0,
         default_variant: false,
     });
     assert!(caps.serves_audio_speech());
@@ -4054,6 +4065,9 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         }
     };
 
@@ -4075,4 +4089,76 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             "validate_prompt must reject ({max_new}, {plp}, {po})"
         );
     }
+}
+
+#[test]
+fn mixed_prompt_conditioning_derives_audio_and_vision_bindings_from_contract() {
+    let mut cfg = config();
+    let m = mixed_manifest(&mut cfg, 1);
+    let mixed_64 = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Mixed && g.prefill_capacity == 64)
+        .unwrap()
+        .name
+        .clone();
+
+    // Strip vision conditioning from Mixed(2, 1, 64) so it is text-only while Mixed(2, 1, 128)
+    // retains Prefill's declared vision bindings.
+    let is_vision_input = |s: ValueSource| {
+        matches!(
+            s,
+            ValueSource::ImageFeatureIndex
+                | ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    };
+    for graph in &mut cfg.contract.graphs {
+        if graph.graph == mixed_64 {
+            graph.inputs.retain(|i| !is_vision_input(i.source));
+        }
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![(
+            (2, 1, 128),
+            crate::scheduler::MixedPromptConditioning {
+                vision: true,
+                audio: false,
+            },
+        )]
+    );
+
+    // Adding AudioFeatureSlot to Mixed(2, 1, 64) advertises audio conditioning on that shape only.
+    for graph in &mut cfg.contract.graphs {
+        if graph.graph == mixed_64 {
+            graph.inputs.push(testing::binding(
+                "audio_feature_slot",
+                ValueSource::AudioFeatureSlot,
+                InputIndexing::Scalar,
+                0,
+                -1,
+            ));
+        }
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![
+            (
+                (2, 1, 64),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: false,
+                    audio: true,
+                },
+            ),
+            (
+                (2, 1, 128),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: true,
+                    audio: false,
+                },
+            ),
+        ]
+    );
 }

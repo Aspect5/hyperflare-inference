@@ -235,8 +235,11 @@ async fn spawn_grpc_http_server_with_admin(
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
-        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 256,
@@ -302,6 +305,7 @@ async fn spawn_grpc_http_server_with_admin(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     });
     let app = router(state, &served_names, 1024 * 1024);
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2996,6 +3000,14 @@ async fn grpc_ephemeral_branch_evicts_vram_up_to_parent_on_delete_and_abort() {
         .continuation
         .unwrap()
         .continuation_id;
+    assert!(
+        captured_evictions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(evicted, _, _)| evicted >= 1),
+        "superseded ephemeral Append flush must complete eviction before Append returns"
+    );
 
     // Advancing W1 -> W2 deletes W1 with evict_prefix_cache=true stopping at W2, which
     // keeps W1's shared prefix intact for W2 while immediately evicting W1's diverged

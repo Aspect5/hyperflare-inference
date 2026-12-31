@@ -21,6 +21,7 @@ mod vocabulary;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
@@ -32,6 +33,26 @@ pub(crate) fn validate_chat_template(source: &str) -> Result<()> {
     templates::compile(source).map(|_| ()).map_err(|error| {
         Error::frontend(FrontendError::Template(Failure::caused_by(error.to_string(), error)))
     })
+}
+
+/// Compiled model-provided Jinja template for `/v1/audio/transcriptions` and `/v1/audio/translations`.
+pub struct CompiledTranscriptionTemplate {
+    template: jinja::CompiledTemplate,
+}
+
+const PROMPT_PROBE_SENTINEL_A: &str = "__flare_transcription_prompt_probe_a__";
+const PROMPT_PROBE_SENTINEL_B: &str = "__flare_transcription_prompt_probe_b__";
+
+impl CompiledTranscriptionTemplate {
+    pub fn compile(source: &str) -> Result<Self> {
+        let template = templates::compile_unmarked(source).map_err(|error| {
+            Error::frontend(FrontendError::Template(Failure::caused_by(
+                error.to_string(),
+                error,
+            )))
+        })?;
+        Ok(Self { template })
+    }
 }
 
 pub struct Asset {
@@ -1121,12 +1142,15 @@ fn encode_with_budget(
 struct JsonTemplateSupport {
     json_schema: bool,
     json_object: bool,
+    response_format_json_schema: bool,
+    json_schema_alters_suffix: bool,
+    response_format_alters_suffix: bool,
 }
 
 pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     /// Half-width in bytes of the longest added-vocabulary token, used to size split-boundary
     /// verification windows without rescanning the added vocabulary on each request.
     straddle_half: usize,
@@ -1142,6 +1166,8 @@ pub struct Frontend {
     template_encoding: TemplateEncoding,
     template: Option<jinja::CompiledTemplate>,
     template_source: String,
+    transcription_template: Option<CompiledTranscriptionTemplate>,
+    translation_template: Option<CompiledTranscriptionTemplate>,
     bos_token_id: Option<u32>,
     /// Accepted `reasoning_effort` values declared by the core, when it declares them.
     reasoning_effort: Option<crate::model::contract::EnumValues>,
@@ -1223,6 +1249,24 @@ impl Frontend {
     pub(crate) fn with_max_encode_threads(mut self, max_threads: usize) -> Self {
         self.encode_threads = EncodeThreadBudget::new(max_threads);
         self
+    }
+
+    pub fn with_transcription_templates(
+        mut self,
+        prompt_template: Option<&str>,
+        translation_prompt_template: Option<&str>,
+    ) -> Result<Self> {
+        let prompt_src = prompt_template.filter(|s| !s.is_empty());
+        let translate_src = translation_prompt_template.filter(|s| !s.is_empty());
+        self.transcription_template = match prompt_src {
+            Some(source) => Some(CompiledTranscriptionTemplate::compile(source)?),
+            None => None,
+        };
+        self.translation_template = match translate_src {
+            Some(source) => Some(CompiledTranscriptionTemplate::compile(source)?),
+            None => None,
+        };
+        Ok(self)
     }
     pub fn bos_token_id(&self) -> Option<u32> {
         self.bos_token_id
@@ -1466,6 +1510,10 @@ impl Frontend {
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
     }
+    #[cfg(feature = "server")]
+    pub(crate) fn shared_tokenizer(&self) -> Arc<Tokenizer> {
+        self.tokenizer.clone()
+    }
     pub fn template_default(&self, name: &str) -> Option<&Json> {
         self.defaults.get(name)
     }
@@ -1475,46 +1523,172 @@ impl Frontend {
             return JsonTemplateSupport {
                 json_schema: false,
                 json_object: false,
+                response_format_json_schema: false,
+                json_schema_alters_suffix: false,
+                response_format_alters_suffix: false,
             };
         }
         *self.json_template_support.get_or_init(|| {
+            fn probe_bracketed<const N: usize>(
+                template: &jinja::CompiledTemplate,
+                base: &Map<String, Json>,
+                variants: [Option<&Map<String, Json>>; N],
+            ) -> Option<(String, [Option<String>; N])> {
+                // Bracket probes with baseline renders so a second-boundary change in templates
+                // calling `strftime_now` cannot produce a false positive or false negative.
+                for _ in 0..2 {
+                    let before = template.render(base, &[]).ok().map(|r| r.text);
+                    let outputs = variants.map(|ctx| {
+                        ctx.and_then(|c| template.render(c, &[]).ok().map(|r| r.text))
+                    });
+                    let after = template.render(base, &[]).ok().map(|r| r.text);
+                    if let Some(before_text) = before
+                        && after.as_deref() == Some(before_text.as_str())
+                    {
+                        return Some((before_text, outputs));
+                    }
+                }
+                None
+            }
+
+            fn suffix_differs(base_text: &str, out: Option<&str>, marker: &str) -> bool {
+                match (
+                    base_text.split_once(marker),
+                    out.and_then(|text| text.split_once(marker)),
+                ) {
+                    (Some((_, base)), Some((_, variant))) => variant != base,
+                    _ => true,
+                }
+            }
+
             let template = self.template.as_ref().unwrap();
+            let user_marker = "FLARE_USER_PROBE";
+            let marker = "FLARE_JSON_SCHEMA_PROBE";
             let mut base_context = self.defaults.clone();
+            // Clear schema-formatting defaults so server configuration cannot mask template
+            // capability probes or poison baseline suffix comparisons.
+            base_context.remove("json_schema");
+            base_context.remove("response_format");
+            base_context.remove("response_schema");
             base_context.insert(
                 "messages".into(),
-                serde_json::json!([{"role":"user","content":"Hello"}]),
+                serde_json::json!([{"role":"user","content":user_marker}]),
             );
             base_context.insert("add_generation_prompt".into(), false.into());
             base_context.insert("continue_final_message".into(), false.into());
 
-            let marker = "FLARE_JSON_SCHEMA_PROBE";
-            let mut schema_context = base_context.clone();
-            schema_context.insert(
-                "json_schema".into(),
-                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}}),
-            );
-            let json_schema = template
-                .render(&schema_context, &[])
-                .is_ok_and(|rendered| rendered.text.contains(marker));
+            let schema_value =
+                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}});
+            let rf_schema_value = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": schema_value,
+                }
+            });
+            let with_entry = |base: &Map<String, Json>, key: &str, value: Json| {
+                let mut ctx = base.clone();
+                ctx.insert(key.into(), value);
+                ctx
+            };
+            let schema_context = with_entry(&base_context, "json_schema", schema_value.clone());
+            let rf_schema_context =
+                with_entry(&base_context, "response_format", rf_schema_value.clone());
+            let obj_context = with_entry(&base_context, "response_format", "json_object".into());
 
-            let mut obj_context = base_context.clone();
-            obj_context.insert("response_format".into(), "json_object".into());
-            let mut json_object = false;
-            // Bracket the probe with baseline renders so a second-boundary tick in templates
-            // calling `strftime_now` cannot produce a false positive or false negative.
-            for _ in 0..2 {
-                let before = template.render(&base_context, &[]).ok().map(|r| r.text);
-                let with_obj = template.render(&obj_context, &[]).ok().map(|r| r.text);
-                let after = template.render(&base_context, &[]).ok().map(|r| r.text);
-                if before.is_some() && before == after {
-                    json_object = with_obj.is_some() && with_obj != before;
-                    break;
+            let (
+                json_schema,
+                response_format_json_schema,
+                json_object,
+                mut json_schema_alters_suffix,
+                mut response_format_alters_suffix,
+            ) = if let Some((base_text, [with_schema, with_rf_schema, with_obj])) = probe_bracketed(
+                template,
+                &base_context,
+                [
+                    Some(&schema_context),
+                    Some(&rf_schema_context),
+                    Some(&obj_context),
+                ],
+            ) {
+                let json_schema = with_schema
+                    .as_deref()
+                    .is_some_and(|text| text.contains(marker));
+                let response_format_json_schema = with_rf_schema
+                    .as_deref()
+                    .is_some_and(|text| text.contains(marker));
+                let json_object = with_obj.as_deref().is_some_and(|text| text != base_text);
+                (
+                    json_schema,
+                    response_format_json_schema,
+                    json_object,
+                    json_schema && suffix_differs(&base_text, with_schema.as_deref(), user_marker),
+                    (response_format_json_schema
+                        && suffix_differs(&base_text, with_rf_schema.as_deref(), user_marker))
+                        || (json_object
+                            && suffix_differs(&base_text, with_obj.as_deref(), user_marker)),
+                )
+            } else {
+                let json_schema = template
+                    .render(&schema_context, &[])
+                    .is_ok_and(|r| r.text.contains(marker));
+                let response_format_json_schema = template
+                    .render(&rf_schema_context, &[])
+                    .is_ok_and(|r| r.text.contains(marker));
+                return JsonTemplateSupport {
+                    json_schema,
+                    json_object: false,
+                    response_format_json_schema,
+                    json_schema_alters_suffix: json_schema,
+                    response_format_alters_suffix: response_format_json_schema,
+                };
+            };
+
+            let check_schema = json_schema && !json_schema_alters_suffix;
+            let check_rf_schema = response_format_json_schema && !response_format_alters_suffix;
+            let check_obj = json_object && !response_format_alters_suffix;
+            if check_schema || check_rf_schema || check_obj {
+                let mut gen_base = base_context;
+                gen_base.insert("add_generation_prompt".into(), true.into());
+                let gen_schema = check_schema
+                    .then(|| with_entry(&gen_base, "json_schema", schema_value));
+                let gen_rf_schema = check_rf_schema
+                    .then(|| with_entry(&gen_base, "response_format", rf_schema_value));
+                let gen_obj = check_obj
+                    .then(|| with_entry(&gen_base, "response_format", "json_object".into()));
+                if let Some((gen_base_text, [gen_schema_out, gen_rf_schema_out, gen_obj_out])) =
+                    probe_bracketed(
+                        template,
+                        &gen_base,
+                        [gen_schema.as_ref(), gen_rf_schema.as_ref(), gen_obj.as_ref()],
+                    )
+                {
+                    if check_schema {
+                        json_schema_alters_suffix |=
+                            suffix_differs(&gen_base_text, gen_schema_out.as_deref(), user_marker);
+                    }
+                    if check_rf_schema {
+                        response_format_alters_suffix |= suffix_differs(
+                            &gen_base_text,
+                            gen_rf_schema_out.as_deref(),
+                            user_marker,
+                        );
+                    }
+                    if check_obj {
+                        response_format_alters_suffix |=
+                            suffix_differs(&gen_base_text, gen_obj_out.as_deref(), user_marker);
+                    }
+                } else {
+                    json_schema_alters_suffix |= check_schema;
+                    response_format_alters_suffix |= check_rf_schema || check_obj;
                 }
             }
 
             JsonTemplateSupport {
                 json_schema,
                 json_object,
+                response_format_json_schema,
+                json_schema_alters_suffix,
+                response_format_alters_suffix,
             }
         })
     }
@@ -1522,6 +1696,11 @@ impl Frontend {
     /// Whether a Jinja chat template natively renders a `json_schema` template variable.
     pub fn renders_json_schema(&self) -> bool {
         self.json_template_support().json_schema
+    }
+
+    /// Whether a Jinja chat template natively renders an OpenAI `response_format` JSON-schema mapping.
+    pub fn renders_response_format_json_schema(&self) -> bool {
+        self.json_template_support().response_format_json_schema
     }
 
     /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
@@ -1535,6 +1714,24 @@ impl Frontend {
     pub(crate) fn generation_prompt_is_prefix_invariant(&self, options: &Map<String, Json>) -> bool {
         if self.prompt_encoder == PromptEncoder::RawText {
             return false;
+        }
+        if self.prompt_encoder == PromptEncoder::Jinja {
+            let has_non_null = |key: &str| {
+                options
+                    .get(key)
+                    .or_else(|| self.defaults.get(key))
+                    .is_some_and(|v| !v.is_null())
+            };
+            let has_rf = has_non_null("response_format");
+            let has_schema = has_non_null("json_schema");
+            if has_rf || has_schema {
+                let support = self.json_template_support();
+                if (has_rf && support.response_format_alters_suffix)
+                    || (has_schema && support.json_schema_alters_suffix)
+                {
+                    return false;
+                }
+            }
         }
         let add_gen = options
             .get("add_generation_prompt")
@@ -1770,20 +1967,34 @@ impl Frontend {
         })
     }
 
-    /// Records the token that request text may spell to position images.
-    fn with_image_placeholder_text(mut self, settings: &FrontendSettings) -> Self {
+    /// Records the token that request text may spell to position images and registers
+    /// any layout-owned added delimiter tokens as protocol controls.
+    fn with_image_placeholder_text(self, settings: &FrontendSettings) -> Self {
         #[cfg(feature = "images")]
-        let text = settings
-            .image
-            .as_ref()
-            .and_then(images::ImageSettings::spelled_placeholder);
+        {
+            self.with_image_settings(settings.image.as_ref())
+        }
         #[cfg(not(feature = "images"))]
-        let text = {
+        {
             let _ = settings;
-            None::<&str>
-        };
+            self
+        }
+    }
+
+    /// Registers `ImageSettings`-owned placeholder and delimiter tokens on this frontend.
+    #[cfg(feature = "images")]
+    pub fn with_image_settings(mut self, image: Option<&images::ImageSettings>) -> Self {
+        let text = image.and_then(images::ImageSettings::spelled_placeholder);
         self.spelled_image_placeholder = text.and_then(|text| self.tokenizer.token_to_id(text));
         self.controls.extend(self.spelled_image_placeholder);
+        if let Some(settings) = image {
+            let ids: Vec<u32> = settings
+                .declared_control_tokens()
+                .into_iter()
+                .filter_map(|tok| self.tokenizer.token_to_id(tok))
+                .collect();
+            self = self.with_controls(ids);
+        }
         self
     }
 
@@ -1799,6 +2010,20 @@ impl Frontend {
                 .filter(|id| added.get(id).is_some_and(|token| !token.content.trim().is_empty())),
         );
         self
+    }
+
+    /// Returns the decoded token text when `token` is a declared protocol control
+    /// (a special token, template marker, or syntax delimiter).
+    #[cfg(feature = "server")]
+    pub(crate) fn control_text(&self, token: u32) -> Option<String> {
+        self.controls
+            .contains(&token)
+            .then(|| {
+                self.decode(&[token], false)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+            })
+            .flatten()
     }
 
     fn load_encoder(
@@ -1916,7 +2141,7 @@ impl Frontend {
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
             generation_prompt_prefix_invariant_overrides: Default::default(),
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             straddle_half,
             ordinary_tokenizer,
             controls,
@@ -1924,6 +2149,8 @@ impl Frontend {
             template_encoding: TemplateEncoding::Text,
             template,
             template_source,
+            transcription_template: None,
+            translation_template: None,
             defaults,
             encode_threads: EncodeThreadBudget::new(default_parallel_encode_threads()),
         };
@@ -1942,6 +2169,71 @@ impl Frontend {
     /// Encodes `text` without the added vocabulary, so a spelled control stays ordinary text.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
         Ok(encode_with_budget(&self.ordinary_tokenizer, text, false, &self.encode_threads)?.0)
+    }
+
+    /// Encodes `text` without the added vocabulary or offset tracking.
+    pub fn encode_ordinary_fast(&self, text: &str) -> Result<Vec<u32>> {
+        let encoding = self
+            .ordinary_tokenizer
+            .encode_fast(text, false)
+            .map_err(map_tokenizer_error)?;
+        Ok(encoding.get_ids().to_vec())
+    }
+
+    /// Encodes a batch of strings without the added vocabulary or offset tracking,
+    /// using bounded thread parallelism from `self.encode_threads` when multiple inputs arrive.
+    pub fn encode_ordinary_batch(&self, texts: &[&str]) -> Result<Vec<Vec<u32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let permit = if texts.len() >= 2 && self.encode_threads.max_threads() >= 2 {
+            Some(self.encode_threads.acquire(texts.len()))
+        } else {
+            None
+        };
+        let workers = permit
+            .as_ref()
+            .map_or(1, |permit| permit.threads().min(texts.len()));
+        if workers < 2 {
+            return texts
+                .iter()
+                .map(|&text| self.encode_ordinary_fast(text))
+                .collect();
+        }
+        let chunk_size = texts.len().div_ceil(workers);
+        let tokenizer = &self.ordinary_tokenizer;
+        let chunk_results: Vec<Result<Vec<Vec<u32>>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = texts
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &text in chunk {
+                            let encoding = tokenizer
+                                .encode_fast(text, false)
+                                .map_err(map_tokenizer_error)?;
+                            out.push(encoding.get_ids().to_vec());
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                            "tokenizer worker panicked",
+                        ))))
+                    })
+                })
+                .collect()
+        });
+        let mut results = Vec::with_capacity(texts.len());
+        for chunk in chunk_results {
+            results.extend(chunk?);
+        }
+        Ok(results)
     }
 
     /// Encodes raw prompt text with `add_special_tokens = false` and no chat template rendering.
@@ -1973,6 +2265,358 @@ impl Frontend {
                     error,
                 )))
             })
+    }
+
+    /// Returns whether `token_id` belongs to the tokenizer's added/special vocabulary.
+    pub fn is_added_token(&self, token_id: u32) -> bool {
+        self.tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .contains_key(&token_id)
+    }
+
+    /// Returns whether this frontend uses a Jinja text chat template compatible with chat
+    /// `input_audio` placeholder splicing.
+    pub fn supports_chat_audio_template(&self) -> bool {
+        self.prompt_encoder == PromptEncoder::Jinja
+            && !matches!(self.template_encoding, TemplateEncoding::TokenSegments)
+    }
+
+    /// Splices the audio soft-token span from `transcription_tokens` (`[pad_start..pad_end]`
+    /// repeating audio pad tokens plus adjacent non-turn audio delimiter tokens not present in
+    /// the chat template's turn framing or `extra_turn_controls`) over the single
+    /// template-emitted (non-ordinary) audio placeholder in `rendered`, re-tokenizing around the
+    /// placeholder's UTF-8 byte boundaries so BPE merges across adjacent request text cannot fail
+    /// or corrupt neighboring tokens. Returns the pre-splice token coordinate edit
+    /// `(at, plen, elen)` applied to `rendered.token_ids`.
+    #[cfg(feature = "server")]
+    pub fn splice_chat_audio(
+        &self,
+        rendered: &mut RenderedPrompt,
+        options: &Map<String, Json>,
+        transcription_tokens: &[u32],
+        pad_start: usize,
+        pad_end: usize,
+        extra_turn_controls: &[u32],
+    ) -> Result<(usize, usize, usize)> {
+        if !self.supports_chat_audio_template() {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "input_audio requires a Jinja text chat template",
+            ));
+        }
+        if pad_start >= pad_end || pad_end > transcription_tokens.len() {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Invalid,
+                "audio clip is too short to produce an audio soft-token span",
+            ));
+        }
+        let mut probe_opts = options.clone();
+        probe_opts.remove("continue_final_message");
+        let p_audio = self.render_chat(
+            &[serde_json::json!({"role": "user", "content": [{"type": "audio"}]})],
+            &probe_opts,
+        )?;
+        let p_text = self.render_chat(
+            &[serde_json::json!({"role": "user", "content": [{"type": "text", "text": "\0"}]})],
+            &probe_opts,
+        )?;
+        let Some(ord_slot) = p_text
+            .ordinary
+            .iter()
+            .find(|r| p_text.text.get((*r).clone()) == Some("\0"))
+        else {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "chat template does not emit user content parts",
+            ));
+        };
+        let prefix_str = &p_text.text[..ord_slot.start];
+        let suffix_str = &p_text.text[ord_slot.end..];
+        if p_audio.text.len() <= prefix_str.len() + suffix_str.len()
+            || !p_audio.text.starts_with(prefix_str)
+            || !p_audio.text.ends_with(suffix_str)
+        {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "chat template does not emit an audio placeholder for input_audio content parts",
+            ));
+        }
+        let placeholder = &p_audio.text[prefix_str.len()..p_audio.text.len() - suffix_str.len()];
+        if placeholder.is_empty() {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "chat template does not emit an audio placeholder for input_audio content parts",
+            ));
+        }
+
+        let mut chat_control_ids: std::collections::HashSet<u32> = p_text
+            .token_ids
+            .iter()
+            .copied()
+            .filter(|&id| self.is_added_token(id))
+            .collect();
+        chat_control_ids.extend(extra_turn_controls.iter().copied());
+        let pad_id = transcription_tokens[pad_start];
+        let is_audio_delimiter =
+            |id: u32| id != pad_id && self.is_added_token(id) && !chat_control_ids.contains(&id);
+        let mut span_start = pad_start;
+        while span_start > 0 && is_audio_delimiter(transcription_tokens[span_start - 1]) {
+            span_start -= 1;
+        }
+        let mut span_end = pad_end;
+        while span_end < transcription_tokens.len()
+            && is_audio_delimiter(transcription_tokens[span_end])
+        {
+            span_end += 1;
+        }
+        let expanded_audio_tokens = &transcription_tokens[span_start..span_end];
+        let pad_start_rel = pad_start - span_start;
+        let pad_end_rel = pad_end - span_start;
+
+        let mut non_ordinary_matches = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel) = rendered.text[cursor..].find(placeholder) {
+            let start = cursor + rel;
+            let end = start + placeholder.len();
+            if !overlaps_ordinary(&rendered.ordinary, start, end) {
+                non_ordinary_matches.push((start, end));
+                cursor = end;
+            } else {
+                cursor = start + placeholder.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        if non_ordinary_matches.len() != 1 {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Invalid,
+                "chat audio placeholder count does not match input_audio parts",
+            ));
+        }
+        let (b_start, b_end) = non_ordinary_matches[0];
+
+        let left_text = &rendered.text[..b_start];
+        let right_text = &rendered.text[b_end..];
+        let left_ordinary: Vec<std::ops::Range<usize>> = rendered
+            .ordinary
+            .iter()
+            .filter(|r| r.start < b_start)
+            .map(|r| r.start..r.end.min(b_start))
+            .collect();
+        let right_ordinary = prefix::shift_ordinary_suffix(&rendered.ordinary, b_end);
+
+        let (seg_left_ids, seg_left_offsets) =
+            encode_with_budget(&self.tokenizer, left_text, false, &self.encode_threads)?;
+        let (seg_right_ids, seg_right_offsets) =
+            encode_with_budget(&self.tokenizer, right_text, false, &self.encode_threads)?;
+
+        let total_images = rendered.image_sources.len();
+        let (left_images, right_images) = if let Some(img_id) = self.spelled_image_placeholder {
+            let lc = seg_left_ids.iter().filter(|&&t| t == img_id).count();
+            let rc = seg_right_ids.iter().filter(|&&t| t == img_id).count();
+            if lc + rc == total_images {
+                (lc, rc)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+
+        let mut left_ids = Vec::with_capacity(seg_left_ids.len().saturating_add(16));
+        let mut left_offsets = Vec::with_capacity(seg_left_offsets.len().saturating_add(16));
+        if !left_text.is_empty() {
+            self.push_segment(
+                left_text,
+                &left_ordinary,
+                &seg_left_ids,
+                &seg_left_offsets,
+                left_images,
+                false,
+                &mut left_ids,
+                &mut left_offsets,
+                None,
+                None,
+            )?;
+        }
+        let mut right_ids = Vec::with_capacity(seg_right_ids.len().saturating_add(16));
+        let mut right_offsets = Vec::with_capacity(seg_right_offsets.len().saturating_add(16));
+        if !right_text.is_empty() {
+            self.push_segment(
+                right_text,
+                &right_ordinary,
+                &seg_right_ids,
+                &seg_right_offsets,
+                right_images,
+                false,
+                &mut right_ids,
+                &mut right_offsets,
+                None,
+                None,
+            )?;
+        }
+
+        let lead = &expanded_audio_tokens[..pad_start_rel];
+        let trail = &expanded_audio_tokens[pad_end_rel..];
+        let trim_start = if !lead.is_empty() && left_ids.ends_with(lead) {
+            pad_start_rel
+        } else {
+            0
+        };
+        let trim_end = if !trail.is_empty() && right_ids.starts_with(trail) {
+            pad_end_rel
+        } else {
+            expanded_audio_tokens.len()
+        };
+        let audio_span = &expanded_audio_tokens[trim_start..trim_end];
+
+        let lcp_tok = rendered
+            .token_ids
+            .iter()
+            .zip(&left_ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_lcs = rendered
+            .token_ids
+            .len()
+            .saturating_sub(lcp_tok)
+            .min(right_ids.len());
+        let lcs_tok = (0..max_lcs)
+            .take_while(|&k| {
+                rendered.token_ids[rendered.token_ids.len() - 1 - k]
+                    == right_ids[right_ids.len() - 1 - k]
+            })
+            .count();
+
+        let at = lcp_tok;
+        let plen = rendered.token_ids.len() - lcp_tok - lcs_tok;
+        let left_tail = &left_ids[lcp_tok..];
+        let right_head = &right_ids[..right_ids.len() - lcs_tok];
+        let elen = left_tail.len() + audio_span.len() + right_head.len();
+
+        let mut replacement = Vec::with_capacity(elen);
+        replacement.extend_from_slice(left_tail);
+        replacement.extend_from_slice(audio_span);
+        replacement.extend_from_slice(right_head);
+
+        rendered.token_ids.splice(at..at + plen, replacement);
+        let new_len = rendered.token_ids.len();
+        for boundary in &mut rendered.message_boundaries {
+            if *boundary >= at + plen {
+                *boundary = (*boundary + elen) - plen;
+            } else if *boundary > at {
+                *boundary = at + elen;
+            }
+        }
+        rendered
+            .message_boundaries
+            .retain(|&b| b > 0 && b < new_len);
+        rendered.message_boundaries.dedup();
+        Ok((at, plen, elen))
+    }
+
+    /// Renders the compiled transcription or translation prompt template attached to this
+    /// frontend and tokenizes it while keeping any untrusted request fields (omitted from
+    /// `control_keys`) encoded with the ordinary tokenizer so user-supplied text such as
+    /// `prompt` cannot inject control tokens.
+    pub fn render_transcription_prompt(
+        &self,
+        translate: bool,
+        context: &Map<String, Json>,
+        control_keys: &[&str],
+    ) -> Result<Vec<u32>> {
+        let template = if translate {
+            self.translation_template.as_ref().ok_or_else(|| {
+                Error::frontend(FrontendError::Template(Failure::new(
+                    "audio translation prompt template is not configured",
+                )))
+            })?
+        } else {
+            self.transcription_template.as_ref().ok_or_else(|| {
+                Error::frontend(FrontendError::Template(Failure::new(
+                    "transcription prompt template is not configured",
+                )))
+            })?
+        };
+        self.render_transcription_prompt_with(template, context, control_keys)
+    }
+
+    fn render_transcription_prompt_with(
+        &self,
+        template: &CompiledTranscriptionTemplate,
+        context: &Map<String, Json>,
+        control_keys: &[&str],
+    ) -> Result<Vec<u32>> {
+        let rendered = template
+            .template
+            .render_with_defaults(context, &[], control_keys)
+            .map_err(|error| {
+                Error::frontend(FrontendError::Template(Failure::caused_by(
+                    error.to_string(),
+                    error,
+                )))
+            })?;
+        // Fail closed when a caller supplies `prompt` but this template branch ignores it for the
+        // active request context (language, audio duration, task). When `rendered.text` matches
+        // `prompt = null`, probe with a distinct sentinel so templates with a fallback literal
+        // (`{{ prompt or "default" }}`) still accept a caller passing that exact literal.
+        if let Some(prompt_value) = context.get("prompt").filter(|v| !v.is_null()) {
+            let mut without_ctx = context.clone();
+            without_ctx.insert("prompt".into(), Json::Null);
+            let without = template
+                .template
+                .render_with_defaults(&without_ctx, &[], control_keys)
+                .map_err(|error| {
+                    Error::frontend(FrontendError::Template(Failure::caused_by(
+                        error.to_string(),
+                        error,
+                    )))
+                })?;
+            if rendered.text == without.text {
+                let sentinel = match prompt_value.as_str() {
+                    Some(PROMPT_PROBE_SENTINEL_A) => PROMPT_PROBE_SENTINEL_B,
+                    _ => PROMPT_PROBE_SENTINEL_A,
+                };
+                let mut sentinel_ctx = without_ctx;
+                sentinel_ctx.insert("prompt".into(), Json::from(sentinel));
+                let with_sentinel = template
+                    .template
+                    .render_with_defaults(&sentinel_ctx, &[], control_keys)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Template(Failure::caused_by(
+                            error.to_string(),
+                            error,
+                        )))
+                    })?;
+                if with_sentinel.text == without.text {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Feature,
+                        "prompt is not supported by this model core",
+                    ));
+                }
+            }
+        }
+        let text = rendered.text;
+        let ordinary = rendered.ordinary;
+        let (ids, offsets) =
+            encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
+        if ordinary.is_empty() {
+            return Ok(ids);
+        }
+        let mut out_ids = Vec::with_capacity(ids.len());
+        let mut out_offsets = Vec::with_capacity(offsets.len());
+        self.push_segment(
+            &text,
+            &ordinary,
+            &ids,
+            &offsets,
+            0,
+            true,
+            &mut out_ids,
+            &mut out_offsets,
+            None,
+            None,
+        )?;
+        Ok(out_ids)
     }
 
     pub fn render_chat(
@@ -2038,6 +2682,27 @@ impl Frontend {
         build_prefix: bool,
     ) -> Result<(RenderedPrompt, Option<RenderedPrefix>, usize)> {
         let mut context = self.defaults.clone();
+        // Clear sibling schema-formatting defaults so server configuration cannot shadow a
+        // request-supplied `response_format` or `json_schema` at render time.
+        let has_req_rf = options.get("response_format").is_some_and(|v| !v.is_null());
+        let has_req_schema = options.get("json_schema").is_some_and(|v| !v.is_null());
+        if has_req_rf {
+            if !options.contains_key("json_schema") {
+                context.remove("json_schema");
+            }
+            let bare_rf_schema =
+                options.get("response_format").and_then(Json::as_str) == Some("json_schema");
+            if !bare_rf_schema && !options.contains_key("response_schema") {
+                context.remove("response_schema");
+            }
+        } else if has_req_schema {
+            if !options.contains_key("response_format") {
+                context.remove("response_format");
+            }
+            if !options.contains_key("response_schema") {
+                context.remove("response_schema");
+            }
+        }
         context.extend(options.clone());
         let continuation = match context.remove("continue_final_message") {
             None | Some(Json::Null | Json::Bool(false)) => None,
@@ -2343,6 +3008,7 @@ impl Frontend {
                     &seg_ids,
                     &seg_offsets,
                     image_sources.len(),
+                    false,
                     &mut token_ids,
                     &mut offsets,
                     build_prefix.then_some(&mut text_cuts),
@@ -2456,6 +3122,7 @@ impl Frontend {
                 &seg_ids,
                 &seg_offsets,
                 images,
+                false,
                 &mut suffix_ids,
                 &mut suffix_offsets,
                 build_prefix.then_some(&mut suffix_cuts),
@@ -2679,6 +3346,7 @@ impl Frontend {
         ids: &[u32],
         offsets: &[(usize, usize)],
         images: usize,
+        all_added_are_controls: bool,
         ids_out: &mut Vec<u32>,
         offsets_out: &mut Vec<(usize, usize)>,
         mut cuts_out: Option<&mut Vec<prefix::TextCut>>,
@@ -2688,6 +3356,7 @@ impl Frontend {
             .tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder();
+        let is_control = |id: u32| all_added_are_controls || self.controls.contains(&id);
         // An added token with lstrip or rstrip also covers adjacent whitespace, which may be
         // request text. Only the token's own bytes decide whether the request spelled it.
         let spelled = |at: usize| {
@@ -2710,7 +3379,7 @@ impl Frontend {
         // image placeholder that positions an attached image.
         let closes = |at: usize| {
             let id = ids[at];
-            (added.contains_key(&id) && !(self.controls.contains(&id) && spelled(at)))
+            (added.contains_key(&id) && !(is_control(id) && spelled(at)))
                 || positional == Some(id)
         };
         let (mut from, mut from_byte, mut dirty) = (0, 0, false);
@@ -2718,7 +3387,7 @@ impl Frontend {
         let mut first_region_dirty = false;
         for at in 0..=ids.len() {
             if at < ids.len() && !closes(at) {
-                dirty |= self.controls.contains(&ids[at]) && added.contains_key(&ids[at]);
+                dirty |= is_control(ids[at]) && added.contains_key(&ids[at]);
                 continue;
             }
             if first_region {
@@ -2734,7 +3403,7 @@ impl Frontend {
                     offsets,
                     from..at,
                     from_byte..end,
-                    |idx| self.controls.contains(&ids[idx]) && added.contains_key(&ids[idx]),
+                    |idx| is_control(ids[idx]) && added.contains_key(&ids[idx]),
                     ids_out,
                     offsets_out,
                 )?;
@@ -3262,10 +3931,8 @@ mod tests {
         require_send_sync::<Frontend>();
     }
 
-    fn role_frontend(guard: &str) -> Frontend {
-        let source = format!(
-            "{{% for message in messages %}}{guard}{{{{ message.role }}}}:{{{{ message.content }}}}\n{{% endfor %}}"
-        );
+    fn template_frontend(source: impl Into<String>) -> Frontend {
+        let source = source.into();
         let template = Some(jinja::CompiledTemplate::compile(&source).unwrap());
         Frontend {
             prompt_encoder: PromptEncoder::Jinja,
@@ -3274,10 +3941,12 @@ mod tests {
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
-            tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
             straddle_half: 0,
             template,
             template_source: source,
+            transcription_template: None,
+            translation_template: None,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
@@ -3289,6 +3958,12 @@ mod tests {
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
+    }
+
+    fn role_frontend(guard: &str) -> Frontend {
+        template_frontend(format!(
+            "{{% for message in messages %}}{guard}{{{{ message.role }}}}:{{{{ message.content }}}}\n{{% endfor %}}"
+        ))
     }
 
     #[test]
@@ -3385,10 +4060,12 @@ mod tests {
                 controls: Default::default(),
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
-                tokenizer: tok,
+                tokenizer: Arc::new(tok),
                 straddle_half: 4,
                 template: Some(jinja::CompiledTemplate::compile(source).unwrap()),
                 template_source: source.to_owned(),
+                transcription_template: None,
+                translation_template: None,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
@@ -3539,29 +4216,7 @@ mod tests {
             let source = format!(
                 "{{% if reasoning_effort not in {levels} %}}{{{{ raise_exception('unsupported effort') }}}}{{% endif %}}"
             );
-            let template = Some(jinja::CompiledTemplate::compile(&source).unwrap());
-            let frontend = Frontend {
-                prompt_encoder: PromptEncoder::Jinja,
-                image_placeholder_token_id: None,
-                ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-                controls: Default::default(),
-                spelled_image_placeholder: None,
-                template_encoding: TemplateEncoding::Text,
-                tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-                straddle_half: 0,
-                template,
-                template_source: source,
-                bos_token_id: None,
-                vocabulary_bytes: Default::default(),
-                reasoning_effort: None,
-                template_efforts: Default::default(),
-                inline_system_messages: Default::default(),
-                json_template_support: Default::default(),
-                generation_prompt_prefix_invariant: Default::default(),
-                generation_prompt_prefix_invariant_overrides: Default::default(),
-                defaults: Map::new(),
-                encode_threads: EncodeThreadBudget::new(1),
-            };
+            let frontend = template_frontend(source);
             for (candidates, expected) in [
                 (&["low"][..], expected[0]),
                 (&["high", "medium"][..], expected[1]),
@@ -3770,30 +4425,7 @@ mod tests {
     fn render_failure_retains_template_cause_and_detail() {
         use std::error::Error as _;
 
-        let source = "{{ raise_exception('fixture rejection') }}";
-        let template = Some(jinja::CompiledTemplate::compile(source).unwrap());
-        let frontend = Frontend {
-            prompt_encoder: PromptEncoder::Jinja,
-            image_placeholder_token_id: None,
-            bos_token_id: None,
-            vocabulary_bytes: Default::default(),
-            reasoning_effort: None,
-            template_efforts: Default::default(),
-            inline_system_messages: Default::default(),
-            json_template_support: Default::default(),
-            generation_prompt_prefix_invariant: Default::default(),
-            generation_prompt_prefix_invariant_overrides: Default::default(),
-            ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-            controls: Default::default(),
-            spelled_image_placeholder: None,
-            template_encoding: TemplateEncoding::Text,
-            tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-            straddle_half: 0,
-            template,
-            template_source: source.to_owned(),
-            defaults: Map::new(),
-            encode_threads: EncodeThreadBudget::new(1),
-        };
+        let frontend = template_frontend("{{ raise_exception('fixture rejection') }}");
         let error = frontend
             .render_chat(
                 &[serde_json::json!({"role":"user","content":"x"})],

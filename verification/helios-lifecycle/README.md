@@ -256,21 +256,25 @@ offload-lease deferral via `ready_pending`), `COMMIT`, `COMPLETE`, overlapping
 `MIGRATE_KV`/`MIGRATED_KV` (`Ok`, recoverable drained error, and fatal undrained
 error or timeout), coordinator migration timeout, idle `SLEEP`/`SLEPT`
 (`CoordSleepPeersOk`, `CoordSleepPeersPartialFail`), `WAKE`/`WOKEN`
-(`CoordWakePeersOk`), post-wake `TUNE`/`TUNED` replay (`CoordTuneGraphOk`,
-`CoordTuneGraphFailDrained`, `CoordTuneGraphFailUndrained`), and
-`DRAIN`/`DRAINED` teardown. Invariants verify every-peer readiness before commit
-(`CommitRequiresEveryPeer`), resolution of already-`READY` frames before exiting
-after an undrained peer migration error or timeout so collectives never strand
-(`NoStrandedCollective`), immediate coordinator poisoning before committing or
-submitting new steps upon observing `MIGRATED_KV(ERR_UNDRAINED)`
-(`UndrainedMigrationStopsServing`), draining submitted frames and in-flight
-migrations before peer exit (`NoAbandonedInFlightWork`), consuming trailing
-`MIGRATED_KV` packets during `drain_peers_on_close` before `DRAINED`
-(`DrainCompletesCleanly`), requiring prior `WAKE` before `TUNE` and completed
-post-wake tuning with auto-closed peer tuning windows before resuming forward
-steps (`WakeTuningRequiresPriorWake`), fail-closed partial sleep and immediate
-peer abandonment on undrained wake tuning failure
-(`UndrainedTuningAbandonsPeer`), and bounded ordered execution windows
+(`CoordWakePeersOk`), post-wake `TUNE`/`TUNED` replay (`CoordTuneGraphOk`, `CoordTuneGraphFailDrained`, `CoordTuneGraphFailUndrained`),
+idle live VMM KV cache resizing over `RESIZE_KV`/`RESIZED_KV` (`CoordResizeKvOk`,
+`CoordResizeKvPartialCommit`, `CoordResizeKvRollbackSubset`,
+`CoordResizeKvPoison`) tracking per-rank active page state (`coordPages`,
+`peerPages`, `resizeActive`), and `DRAIN`/`DRAINED` teardown. Invariants verify
+every-peer readiness before commit (`CommitRequiresEveryPeer`), resolution of
+already-`READY` frames before exiting after an undrained peer migration error or
+timeout so collectives never strand (`NoStrandedCollective`), immediate
+coordinator poisoning before committing or submitting new steps upon observing
+`MIGRATED_KV(ERR_UNDRAINED)` (`UndrainedMigrationStopsServing`), draining
+submitted frames and in-flight migrations before peer exit
+(`NoAbandonedInFlightWork`), consuming trailing `MIGRATED_KV` packets during
+`drain_peers_on_close` before `DRAINED` (`DrainCompletesCleanly`), requiring
+prior `WAKE` before `TUNE` and completed post-wake tuning with auto-closed peer
+tuning windows before resuming forward steps (`WakeTuningRequiresPriorWake`),
+fail-closed partial sleep and immediate peer abandonment on undrained wake tuning
+failure (`UndrainedTuningAbandonsPeer`), cross-rank active KV page agreement
+whenever unpoisoned and not mid-rollback with no step submissions while pages
+are split (`ResizeKeepsRanksAligned`), and bounded ordered execution windows
 (`WindowAndOrder`).
 `execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges`
 drives production `ParallelCoordinator` and `serve_rank_loop` instances over
@@ -279,10 +283,16 @@ migration success and error, peer undrained failure after `READY` resolved by
 `COMMIT`, coordinator poisoning before committing an already-`READY` frame,
 poisoned close draining surviving peers with trailing `MIGRATED_KV`, full
 sleep/wake/two-graph tuning/step round-trip (Trace 5), drained versus undrained
-peer wake tuning failure (Trace 6), and fail-closed partial peer sleep on an
-`Execution.async_transfers` core (Trace 7), emitting a 31-integer projection
+peer wake tuning failure (Trace 6), fail-closed partial peer sleep on an
+`Execution.async_transfers` core (Trace 7), idle `RESIZE_KV` query/align/shrink
+and partial peer grow commit followed by subset rollback and normal step
+execution (Trace 8), and fail-closed poisoning on a mismatched `RESIZE_KV` reply
+blocking subsequent submissions (Trace 9), emitting a 35-integer projection
 checked against `ParallelProtocol.AllowedEdge`. Model and Rust source mutations
-in `check.py --mutations` verify each guard fails when bypassed.
+in `check.py --mutations` verify each guard (including `ParallelProtocol.tla`
+resize/rollback invariants, `parallel.rs` resize/rollback/poison checks, and
+`server/runtime.rs` multi-host divergence/rollback/health guards) fails when
+bypassed.
 
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
@@ -401,7 +411,7 @@ in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true
 quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
 guard fails this suite.
 
-In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, proactive demotion exhaustion, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
+In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, vision image-slot release (last-use fence, in-flight accounting, conditioned end, and final conditioned window), proactive demotion exhaustion, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
 
 ## TLA+ models and Rust conformance
 
@@ -573,11 +583,11 @@ cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 ```
 
-Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
+Run the Kani proofs from `.github/workflows/formal-verification.yml` and the accompanying manifest-lookup diagnostic test. The `runtime-core` feature includes core schema and allocation range checks.
 
 ```sh
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
-cargo test --locked --manifest-path helios/Cargo.toml --lib \
+cargo test --locked --manifest-path helios/Cargo.toml --features runtime-core --lib \
   model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors -- --exact
 ```
 
@@ -590,6 +600,7 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
 - `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
+- `helios/src/runtime_core/mod.rs` checks `copy_range` against `u128` arithmetic for every `usize` base address, allocation size, byte offset, and length. It verifies range acceptance, starting address, and length. CUDA mapping validity and synchronization require GPU tests.
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
 
@@ -619,6 +630,27 @@ The invariants require exact physical page conservation and disjointness across 
 | `BeginDemote`, `CommitDemote`, `AbortDemote`, `BeginPromote`, `CommitPromote`, `AbortPromote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `begin_device_promotion`, `commit_device_promotion`, `abort_kv_migration` |
 
 The invariants require disjoint page ownership across checkpoints, active snapshot aliases, `free_pages`, active requests, host restores, and in-flight migrations (`PagePartition`), state-only read-side masking safety consulting `junkMask` (`ReaderMaskingSafe`: complete-page checkpoints and full-page requests carry no residual junk bit, active read extents satisfy `reqReadExtent <= reqValid`, and no read on any page in `Bits(junkMask)` exposes unwritten tail bytes via `JunkTailExposedAt`), and consistent migration tier directions (`MigrationAndRestoreConsistency`). `scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model` drives production `RequestScheduler` transitions through depth 12 to verify page-ownership partitioning under unzeroed reuse, asserts on every active partial junk page and partial dirty host restore that the unwritten tail retains `0xFF` bytes and an unmasked `0.0 * decode_fp8_e4m3fn` reduction over that same buffer produces `NaN` while the masked read matches `1.0f32`, and emits 10-integer observed edges checked against `ReclaimedPageMasking.tla`. Kernel-side read masking itself is enforced and tested against shipping SM120 `b12x` kernels in `local-inference-lab/flashinfer` (with SM103 `inkling2` TMA V-tile masking tracked open under `#116`); `execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place` exercises a synthetic PTX FP8 masked reader across Helios's `Local`, `Threaded`, and `Parallel` executors and `HostStore` (scheduled in `.github/workflows/gpu-tests.yml`'s `gpu-2` job). Model and Rust mutations in `check.py --mutations` verify detection of unmasked out-of-range reads (`ReaderMaskingSafe`), stale destination `junkMask` on complete-page demotion (`ReaderMaskingSafe`), alias/free-page partition faults (`PagePartition`), tier mismatches (`MigrationAndRestoreConsistency`), and missing `release_snapshot`/`reserve_snapshot_id` free-page updates.
+
+### Page partition during live KV cache resizing
+
+`ReclaimedPageMasking.tla` and `KvMigration.tla` model a fully mapped pool. Their
+`PagePartition` invariants do not cover the hole left by a KV cache shrink. The scheduler
+withholds free pages in `[balloon_hole_start, balloon_hole_end)` in
+`ballooned_device_pages` and free snapshot rows whose backing intersects that
+interval in `ballooned_snapshots`. The Rust `release_snapshot` routes the row and
+any pages losing their last reference to the withheld sets if they intersect the hole,
+not to the allocatable pool. Grow and rollback restore only resources outside the
+remaining hole. A hole reduces capacity without renumbering higher page IDs.
+
+`check.py --mutations` exercises 11 Rust guards outside that model boundary:
+
+| Operation | Faults introduced by the mutations |
+|---|---|
+| Snapshot partition | Omit withholding at shrink, ignore aliases installed after shrink, withhold across an empty hole, or return a released hole row to the free set. |
+| VMM plan | Unmap a chunk whose aliased snapshot rows lack a corresponding KV conflict. |
+| Reservation | Reuse a withheld row in a quote or count a retiring hole row in a projection. |
+| Page eligibility | Bound snapshot selection or shared host KV projection by capacity instead of page ID, or credit released hole pages toward reclaim. |
+| Drain | Skip eviction of idle checkpoints holding snapshot rows in the hole. |
 
 ## Mutation coverage with cargo-mutants
 
