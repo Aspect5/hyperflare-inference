@@ -1240,7 +1240,12 @@ fn resolve_extent_files(
         files.len(),
         payload_export::MAX_PAYLOAD_INSTALL_WORKERS,
         |index| files[index].1.len(),
-        |index| Ok(files[index].1.digest()?),
+        |index| {
+            let (path, pinned) = &files[index];
+            pinned.digest().map_err(|error| {
+                invalid(format!("hash external extent file {}: {error}", path.display()))
+            })
+        },
         |error| invalid(format!("spawn extent digest worker: {error}")),
         || invalid("extent digest worker panicked"),
     )?;
@@ -8130,6 +8135,49 @@ mod payload_export_tests {
         let error = publish().unwrap_err();
         assert!(
             error.to_string().contains("missing.seg is empty"),
+            "{error}"
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    /// Linux opens a directory for reading and rejects the read, so this source passes the
+    /// open checks and fails inside a digest worker.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_extent_is_named_and_blocks_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut rank = staged_rank(root.path());
+        let directory = root.path().join("experts.dir");
+        fs::write(&directory, [0; 24])?;
+        let readable = root.path().join("readable.seg");
+        fs::write(&readable, [7])?;
+        let unreadable = root.path().join("unreadable.seg");
+        fs::create_dir(&unreadable)?;
+        // Some filesystems report zero bytes for an empty directory, which fails the size check.
+        fs::write(unreadable.join("entry"), [7])?;
+        rank.external_extents
+            .push(super::super::ExternalExtentInput {
+                channel: "experts".into(),
+                directory,
+                segments: vec![readable, unreadable.clone()],
+                segment_names: vec![],
+            });
+        let output = root.path().join("published");
+        let error = publish_payload(
+            &output,
+            &[rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(&format!("hash external extent file {}", unreadable.display())),
             "{error}"
         );
         assert!(!output.exists());
