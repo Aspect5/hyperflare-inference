@@ -1073,8 +1073,8 @@ editable checkouts sharing a version and architecture. On Linux, Helios persists
 warm graph-duration priors (including per-context speculative bins and
 prefill/mixed context slopes) under `~/.cache/flare/scheduler-costs`, scoped by
 core digest, GPU topology, executable, driver, resolved embedding-table storage,
-host and device transfer pool sizes per rank and channel, and graph catalog.
-`--no-scheduler-cost-cache` disables reads and writes.
+host and device transfer pool sizes per rank and channel (within 5%), and graph
+catalog. `--no-scheduler-cost-cache` disables reads and writes.
 
 `MODEL` resolves in order: (1) existing directory, (2) `org/name[@rev]` matched
 case-insensitively against declared Hub sources, (3) alias. With

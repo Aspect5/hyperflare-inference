@@ -177,7 +177,7 @@ impl GraphCostCacheLocation {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct TransferPoolScope {
     rank: usize,
     channel: String,

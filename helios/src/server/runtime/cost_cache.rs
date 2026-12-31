@@ -26,6 +26,10 @@ use std::{
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SCHEMA: u32 = 5;
 const MAX_BYTES: u64 = 1024 * 1024;
+/// Largest accepted difference between a stored and a loaded pool capacity, as
+/// a divisor of the larger one. Automatic sizing reads free memory at load, so
+/// an uncapped pool changes by a few granules whenever other processes do.
+const POOL_TOLERANCE_DIVISOR: u64 = 20;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Scope {
@@ -40,7 +44,6 @@ struct Scope {
     max_active: usize,
     prefill_chunk_size: usize,
     embedding_table_storage: Option<String>,
-    transfer_pools: Vec<TransferPoolScope>,
     graphs: Vec<String>,
 }
 
@@ -53,12 +56,30 @@ struct Header {
 struct Stored {
     schema: u32,
     scope: Scope,
+    transfer_pools: Vec<TransferPoolScope>,
     costs: Vec<RetainedGraphCost>,
 }
 
 pub(super) struct Cache {
     path: PathBuf,
     scope: Scope,
+    transfer_pools: Vec<TransferPoolScope>,
+}
+
+fn similar_capacity(stored: u64, loaded: u64) -> bool {
+    stored.abs_diff(loaded) <= stored.max(loaded) / POOL_TOLERANCE_DIVISOR
+}
+
+/// Ranks and channels must match in load order. An absent pool never matches a
+/// nonempty one.
+fn similar_pools(stored: &[TransferPoolScope], loaded: &[TransferPoolScope]) -> bool {
+    stored.len() == loaded.len()
+        && stored.iter().zip(loaded).all(|(stored, loaded)| {
+            stored.rank == loaded.rank
+                && stored.channel == loaded.channel
+                && similar_capacity(stored.device_bytes, loaded.device_bytes)
+                && similar_capacity(stored.host_bytes, loaded.host_bytes)
+        })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -140,7 +161,6 @@ impl Cache {
                 .engram
                 .as_ref()
                 .map(|binding| binding.storage_scope().to_owned()),
-            transfer_pools: location.transfer_pools,
             graphs,
         };
         // A runtime upgrade replaces the incompatible record instead of
@@ -148,7 +168,11 @@ impl Cache {
         let path = location
             .root
             .join(topology_filename(&scope.core, &scope.gpus));
-        Ok(Self { path, scope })
+        Ok(Self {
+            path,
+            scope,
+            transfer_pools: location.transfer_pools,
+        })
     }
 
     fn read_records(&self) -> CacheResult<Option<Vec<RetainedGraphCost>>> {
@@ -167,7 +191,10 @@ impl Cache {
             return Ok(None);
         }
         let stored: Stored = serde_json::from_slice(&bytes)?;
-        if stored.schema != SCHEMA || stored.scope != self.scope {
+        if stored.schema != SCHEMA
+            || stored.scope != self.scope
+            || !similar_pools(&stored.transfer_pools, &self.transfer_pools)
+        {
             return Ok(None);
         }
         Ok(Some(stored.costs))
@@ -191,6 +218,7 @@ impl Cache {
         let bytes = serde_json::to_vec(&serde_json::json!({
             "schema": SCHEMA,
             "scope": &self.scope,
+            "transfer_pools": &self.transfer_pools,
             "costs": costs,
         }))?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -266,9 +294,9 @@ mod tests {
                 max_active: 8,
                 prefill_chunk_size: 4096,
                 embedding_table_storage: None,
-                transfer_pools: Vec::new(),
                 graphs: vec!["Decode:1".into()],
             },
+            transfer_pools: Vec::new(),
         };
         (directory, cache)
     }
@@ -368,7 +396,7 @@ mod tests {
             device_bytes,
             host_bytes,
         };
-        cache.scope.transfer_pools = vec![
+        cache.transfer_pools = vec![
             pool(0, "weights", 8192, 4096),
             pool(0, "data", 4096, 0),
             pool(1, "weights", 4096, 8192),
@@ -384,13 +412,56 @@ mod tests {
             (1, pool(0, "other", 4096, 0)),
             (2, pool(2, "weights", 4096, 8192)),
         ] {
-            let original = std::mem::replace(&mut cache.scope.transfer_pools[index], changed);
+            let original = std::mem::replace(&mut cache.transfer_pools[index], changed);
             assert_eq!(cache.read_records().unwrap(), None);
-            cache.scope.transfer_pools[index] = original;
+            cache.transfer_pools[index] = original;
         }
         assert_eq!(cache.read_records().unwrap(), Some(costs));
-        cache.scope.transfer_pools.clear();
+        cache.transfer_pools.clear();
         assert_eq!(cache.read_records().unwrap(), None);
+    }
+
+    #[test]
+    fn automatic_pool_sizing_jitter_keeps_priors_within_tolerance() {
+        const GRANULE: u64 = 2 << 20;
+        const GIB: u64 = 1 << 30;
+        let (_directory, mut cache) = fixture();
+        let costs = vec![cost("Decode:1", 100)];
+        let pools = |device_bytes, host_bytes| {
+            vec![TransferPoolScope {
+                rank: 0,
+                channel: "weights".to_owned(),
+                device_bytes,
+                host_bytes,
+            }]
+        };
+        cache.transfer_pools = pools(20 * GIB, 40 * GIB);
+        cache.write_records(&costs).unwrap();
+
+        for (device, host, matches) in [
+            (20 * GIB - GRANULE, 40 * GIB + GRANULE, true),
+            (19 * GIB, 38 * GIB, true),
+            (19 * GIB - GRANULE, 40 * GIB, false),
+            (20 * GIB, 38 * GIB - GRANULE, false),
+            (20 * GIB, 43 * GIB, false),
+            (20 * GIB, 0, false),
+            (0, 40 * GIB, false),
+        ] {
+            cache.transfer_pools = pools(device, host);
+            assert_eq!(
+                cache.read_records().unwrap().is_some(),
+                matches,
+                "device {device} host {host}"
+            );
+        }
+
+        // An absent host pool matches only an absent host pool.
+        cache.transfer_pools = pools(20 * GIB, 0);
+        cache.write_records(&costs).unwrap();
+        assert_eq!(cache.read_records().unwrap(), Some(costs));
+        cache.transfer_pools = pools(20 * GIB, GRANULE);
+        assert_eq!(cache.read_records().unwrap(), None);
+        assert!(similar_capacity(u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -400,10 +471,7 @@ mod tests {
         let mut stored: serde_json::Value =
             serde_json::from_slice(&fs::read(&cache.path).unwrap()).unwrap();
         stored["schema"] = 4.into();
-        stored["scope"]
-            .as_object_mut()
-            .unwrap()
-            .remove("transfer_pools");
+        stored.as_object_mut().unwrap().remove("transfer_pools");
         fs::write(&cache.path, serde_json::to_vec(&stored).unwrap()).unwrap();
         assert_eq!(cache.read_records().unwrap(), None);
     }

@@ -403,7 +403,7 @@ speculative bins which marks 2-sample confirmation for cold-start sibling
 clamping) replace directly on the next valid post-TTL sample, while confirmed
 entries (`>= 3` samples, including restored cost-cache priors loaded via
 `ActionCosts::restore_durations` from `~/.cache/flare/scheduler-costs`, schema
-4, seeded as 3-anchor baselines) apply symmetric post-TTL confirmation using
+5, seeded as 3-anchor baselines) apply symmetric post-TTL confirmation using
 median absolute deviation (MAD) with a 5% minimum jitter floor
 (`max(4 * MAD, median / 20)`): in-band samples append to the rolling window and
 refresh immediately without clearing sibling prefill strata; out-of-band samples
@@ -925,9 +925,11 @@ or `0` when none exists, rather than an extrapolated partial-fill prediction) un
 driver, resolved embedding-table storage, per-rank transfer pools and graph catalog.
 Each `AsyncTransfer` channel contributes its name and the host and device bytes
 allocated at load time. Changing either capacity can change how often a graph
-waits on transfers. Helios restores matching records as stale priors and
-starts cold on a mismatch. `--no-scheduler-cost-cache` disables both reads
-and writes.
+waits on transfers. Rank and channel order must match exactly, and each capacity
+must be within 5% of the larger value, because automatic pool sizing follows
+free memory at load. An absent pool matches only an absent pool. Helios restores
+matching records as stale priors and starts cold on a mismatch.
+`--no-scheduler-cost-cache` disables both reads and writes.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the
