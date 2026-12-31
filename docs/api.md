@@ -641,25 +641,28 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   unmapped across sleep and wake.
 - `GET /v1/cache/capacity`: returns the live KV cache capacity
   `{"supported", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "page_bytes", "granule_pages"}`
-  (HTTP 503 if the runtime is unavailable). Byte fields sum over local ranks;
-  `page_bytes` is the device KV bytes of one page across all ranks and planes;
-  `granule_pages` is the widest device VMM chunk, in pages, that a resize
-  maps or unmaps as a unit. `supported` is true when the VMM controller can
-  unmap device KV chunks on every local rank. It is false, with zero
-  page and byte fields, on diffusion and stateless encode runtimes, integrated GPUs, multi-host
-  clusters, cores without such a chunk, and after a CUDA failure poisons the
-  VMM controller.
+  (HTTP 503 if the runtime is unavailable). Byte fields sum over all serving
+  ranks (local ranks on a single host, or every rank across a multi-host
+  cluster); `page_bytes` is the device KV bytes of one page across all ranks
+  and planes; `granule_pages` is the widest device VMM chunk, in pages, that a
+  resize maps or unmaps as a unit. `supported` is true when every rank's VMM
+  controller agrees on the resizable page band and can unmap at least one
+  common device KV chunk boundary across all ranks. It is false, with zero
+  page and byte fields, on diffusion and stateless encode runtimes, integrated
+  GPUs, clusters where any host lacks a compatible resizable chunk band, cores
+  without such a chunk, and after a CUDA or peer-coordination failure poisons
+  the VMM controller or executor.
 - `POST /v1/cache/capacity`: shrinks or grows the device VRAM backing the KV
   page pool while generation continues, without pausing HTTP admission or
   recapturing CUDA graphs. Accepts exactly one of `target_kv_bytes` (absolute
-  device KV bytes across local ranks), `delta_bytes` (signed change; negative
+  device KV bytes across all ranks), `delta_bytes` (signed change; negative
   shrinks, positive grows), or `target_device_pages` (absolute active device
   page count), plus optional `timeout_seconds` (`1..=3600`, default `30`), in
   query parameters or JSON body (a parameter given in both places must agree;
   zero or several targets return HTTP 400). Byte targets select the smallest
-  common VMM chunk boundary across local ranks whose physical mapped KV bytes is
+  common VMM chunk boundary across all ranks whose physical mapped KV bytes is
   at least the requested byte target, and page targets round up to the next VMM
-  chunk boundary that is valid on every local rank. Page `0`, which captured
+  chunk boundary that is valid on every rank. Page `0`, which captured
   graphs use as the padded
   page-table target, the lowest chunk granule, device chunks that cannot be
   unmapped, and the device pages above them stay mapped
@@ -672,20 +675,26 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   pages to release them. Once the hole is empty, it waits for submitted graph
   steps, KV migrations, and host-store transfers to finish, pauses persistent
   workers and async-transfer channels, and unmaps the hole's physical
-  allocations on every local rank. A grow maps, grants peer access to, and
-  zeroes new physical allocations before returning the pages to the pool.
+  allocations on every rank (coordinating peer hosts over the tensor-parallel
+  control channel on multi-host clusters). A grow maps, grants local peer
+  access to, and zeroes new physical allocations on every rank before returning
+  the pages to the pool.
   Returns
   `{"previous_device_pages", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "restored_bytes", "migrated_pages", "evicted_pages", "elapsed_ms"}`.
   A shrink that does not empty the hole within `timeout_seconds` returns HTTP
   409 Conflict and restores the previous pool; a shutdown during the drain
   returns HTTP 503. Resizing while asleep returns HTTP 409 Conflict.
-  Multi-host clusters, diffusion and stateless encode runtimes, integrated GPUs, and cores without
-  a device KV chunk eligible for resizing return HTTP 400 (`unsupported_feature` or
+  Diffusion and stateless encode runtimes, integrated GPUs, clusters where any
+  host lacks a compatible resizable chunk band, and cores without a device KV
+  chunk eligible for resizing return HTTP 400 (`unsupported_feature` or
   `invalid_request`), as do targets above the startup device KV capacity. A
-  grow that runs out of device memory unmaps what it had mapped on every rank,
-  keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`); any
-  other CUDA failure while unmapping or mapping poisons the VMM controller and
-  returns HTTP 500. Resize requests serialize with sleep, wake, and other
+  grow that runs out of device memory unmaps what it had mapped on every rank
+  (rolling back already-grown peers when another peer or rank zero runs out of
+  memory), keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`);
+  a failed rollback or any other CUDA or control-channel failure while
+  unmapping or mapping poisons the VMM controller or cluster executor (with
+  staged peer mappings retained on an unconfirmed drain) and returns HTTP 500.
+  Resize requests serialize with sleep, wake, and other
   administration requests. As with `POST /v1/sleep`, a body read failure
   (HTTP 400), read timeout (HTTP 408), or oversized body (HTTP 413) returns
   `{"error": {"message": "...", "type": "invalid_request_error"}}` without
@@ -814,7 +823,13 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   unclosed args, strict calls, and limit/stop-truncated calls never recover.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
-  parameter values; MiMo keeps values verbatim. XTML retains the original text
+  parameter values; MiMo keeps values verbatim. `XML_FUNCTION_ELEMENTS` parses
+  `<function name="..."><param name="...">...</param></function>` calls, keeps
+  `<![CDATA[...]]>` parameter bodies verbatim, unescapes XML named and numeric
+  character entities (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&#...;`,
+  `&#x...;`) in non-CDATA string parameters, rejects duplicate `<param>` names,
+  and never recovers unclosed `</function>` calls at EOS. XTML retains the
+  original text
   of a typed argument (`number`, `boolean`, `object`, `array`, or `null`) that
   is not valid JSON as a string, while rejecting unknown `type` attributes,
   valid JSON values mismatching their declared `type`, duplicate keys, and
@@ -829,8 +844,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `</think>`, `</mm:think>`, `<channel|>`, contract tokens) toggle only on that
   token ID (never ordinary text pieces, including under grammars); multi-token
   delimiters (`<|channel>thought`, DeepSeek) match as text. Qwen `<tool_call>`
-  implicitly ends reasoning; Qwen `<tool_call>`/`<function=` and GLM
-  `<tool_call>` open a call only with a valid header + parameter/closer (Gemma 4
+  and `XML_FUNCTION_ELEMENTS` `<function` (when listed in
+  `reasoning.terminal_markers`) implicitly end reasoning; Qwen
+  `<tool_call>`/`<function=`, GLM `<tool_call>`, and `XML_FUNCTION_ELEMENTS`
+  `<function` open a call only with a valid header + parameter/closer (Gemma 4
   `<|tool_call>`, MiniMax, and `TAGGED_JSON` always open; missing `</parameter>`
   closes at the next parameter/function boundary). Output limits report `length`
   (Chat/Completions), `max_tokens` (Messages), or `incomplete`/`max_output_tokens`
@@ -851,7 +868,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
   DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
-  Qwen/ChatML, GLM, TMLv0, ATEM, and `DELIMITED_ARGS_JSON` constrain required
+  Qwen/ChatML, GLM, `XML_FUNCTION_ELEMENTS`, TMLv0, ATEM, and
+  `DELIMITED_ARGS_JSON` constrain required
   and named calls during generation even for non-strict tools. Non-strict
   arguments still stream without schema validation (ATEM enforces closed
   `<atem:parameter>` tags while leaving parameter values unconstrained). With
@@ -863,12 +881,14 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   remain terminal. A forced choice alone does not add a grammar for assistant
   continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
   starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
-  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM,
+  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, GLM, and
+  `XML_FUNCTION_ELEMENTS`,
   or DSML selected tool names outside the wire identifier set (quotes, angle
   brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
   which fall back to unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
-  grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
+  grammars enforced during generation on DSML, Qwen/ChatML, GLM, and
+  `XML_FUNCTION_ELEMENTS`, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
   post-completion validation across all syntaxes), hoists `input` items with
   `type: "additional_tools"` into the request tool catalog before validation,
@@ -884,24 +904,28 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   boundaries, completing normally with the first call (reader-paced cancel;
   may increment `flare_requests_cancelled_total` and include opening tokens in
   token IDs/logprobs). Parallel tool results with unique IDs matching the
-  preceding assistant message reorder to call order (text+images together;
-  missing/duplicate/unknown IDs keep supplied order; never cross another
-  assistant message).
+  preceding assistant message reorder to call order with their images.
+  Named standalone results stay in place. An anonymous result without an ID,
+  a missing call ID, a duplicate ID or an unknown ID preserves arrival order
+  for the batch. Results never cross another assistant message.
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
-  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, TMLv0, and
+  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM,
+  `XML_FUNCTION_ELEMENTS`, TMLv0, and
   `DELIMITED_ARGS_JSON` (rejected on Responses `type: "custom"` tools,
   `TAGGED_JSON` and other unsupported tool syntaxes, and with Lark answer
-  grammars on DSML/Qwen/GLM). Active Responses `type: "custom"` tools with
+  grammars on DSML/Qwen/GLM/`XML_FUNCTION_ELEMENTS`). Active Responses
+  `type: "custom"` tools with
   `format: {type: "grammar"}` compile into the same whole-generation tool
-  grammar (Lark and regex on DSML/Qwen/GLM; regex on TMLv0 and
+  grammar (Lark and regex on DSML/Qwen/GLM/`XML_FUNCTION_ELEMENTS`; regex on
+  TMLv0 and
   `DELIMITED_ARGS_JSON`), while standalone Lark custom tools on
   TMLv0/`DELIMITED_ARGS_JSON` and custom tool grammars on other syntaxes remain
   post-validated after completion. All declared strict schemas
   validate at admission even when unselected: root/nested objects require
   `"type": "object"`, `"additionalProperties": false`, every property in
   `"required"`, no mixed `"string"` + non-string top-level types on
-  function-tag/GLM, property names excluding `<`, `>`, whitespace (plus control
+  function-tag/GLM/`XML_FUNCTION_ELEMENTS`, property names excluding `<`, `>`, whitespace (plus control
   chars, `"`, `'`, `&`, `\`, `｜` at top level), `enum`/`const` combinable only
   with a compatible `type`, and numeric `enum`/`const` strictly `< 2^53`
   (`±9,007,199,254,740,991`). **Exact decimal range bounds:**
@@ -929,9 +953,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 | DeepSeek DSML | `｜DSML｜` control token (schema literals and custom tool regex/Lark terminals also exclude literal `｜DSML｜` text) |
 | Qwen function tags | `</parameter>`, `<parameter=`, `</function>`, `</tool_call>` |
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
+| `XML_FUNCTION_ELEMENTS` | `<` and `&` in unescaped plain `<param>` bodies; `]]>` in `<![CDATA[...]]>` `<param>` bodies (`const`/`enum` literals containing `<` or `&` without `]]>` emit `<![CDATA[...]]>`, literals containing `]]>` without `<` or `&` emit plain `<param>`, and literals containing both `]]>` and `<` or `&` emit `&amp;`/`&lt;`-escaped plain `<param>` bodies; open regex/free string schemas admit unescaped plain bodies without `<`/`&` and CDATA bodies without `]]>`, while custom tool grammars exclude `]]>` in their CDATA branch and `<`/`&` in their plain branch) |
 
   Standalone admission pre-validation compiles raw custom tool grammars
-  directly (`compile_text`) for all syntaxes. On DSML, Qwen/ChatML, and GLM,
+  directly (`compile_text`) for all syntaxes. On DSML, Qwen/ChatML, GLM, and
+  `XML_FUNCTION_ELEMENTS`,
   generation-compiled custom tool Lark grammars are additionally rewritten so
   the right frontier of `start` consumes the closing parameter delimiter;
   syntaxes that only post-validate custom tool grammars keep full `llguidance`
@@ -962,8 +988,23 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   injects the unique legal control token (without logprobs) or parks for a
   single width-1 masked step (`one_shot_mask`), terminating cleanly via
   `Termination::ProtocolStop` on empty-frame spin or intervention-cap overflow.
-- **Multi-window vision, video inputs, & Anthropic specifics.** Accepts base64
-  PNG, JPEG, static WebP, and non-animated GIF (no remote fetch/animation). On
+- **Multi-window vision, video, chat audio inputs, & Anthropic specifics.**
+  Accepts base64 PNG, JPEG, static WebP, and non-animated GIF (no remote
+  fetch/animation). On text-outputting chat cores using a Jinja text chat
+  template and declaring `ModelContract.audio_input`, a non-empty
+  `FrontendContract.transcription.prompt_template`, an `AUDIO_ENCODE` graph,
+  and a `Prefill` `AudioFeatureSlot` binding, user messages on
+  `/v1/chat/completions` and `/v1/responses` also accept up to one base64 WAV
+  clip (`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`
+  or `audio_url` with `data:audio/wav;base64,...`, `audio/x-wav`, or
+  `audio/wave`, up to 64 MiB decoded WAV subject to `server.max_body_bytes`,
+  resampled to `audio_input` geometry within
+  `16..=audio_input.max_samples`), expanding the chat template's audio
+  placeholder into the core's audio soft-token span and encoding the waveform
+  through `AUDIO_ENCODE` alongside images (isolated in prefix-cache hashing by
+  resampled PCM SHA-256 and excluded from disaggregated prefill handoff;
+  non-WAV formats, non-user/tool-result audio parts, multiple clips, and
+  unsupported cores fail closed with HTTP 400). On
   vision cores declaring `image_tokens.video_feature_token` and video
   preprocessing settings whose host passes hardware NVDEC H.264 probing at
   startup, `video_url` content parts also accept base64 MP4
@@ -1082,7 +1123,15 @@ Output items keep stable IDs across SSE and WebSocket events
 `response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
 echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
-optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
+optional boolean `is_error`. A standalone `function_call_output` can omit
+`call_id` when it supplies a nonblank `name`. It remains a tool result without
+a matching call. A nonblank `namespace` qualifies the standalone name as
+`namespace__name`. Blank namespaces are rejected. An explicit `call_id`
+must be a string and pairs the result by ID regardless of `name`.
+Native DeepSeek renders the result content without a separate name field.
+For mixed standalone and paired results on Kimi K3 and K3.1, update the
+chat template in previously exported Cores to preserve paired tool names.
+Readable reasoning emits as `reasoning_text` with
 empty summary; opaque encrypted-only reasoning histories are rejected. Plaintext
 `agent_message` input items decode as user turns; `agent_message` items carrying
 `encrypted_content` are rejected.
@@ -1158,7 +1207,10 @@ supported.
   canonicalizes `-0.0` to `+0.0`, and hashes name + FP32 bits in declaration
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
-  tracked items in [TODO.txt](TODO.txt)). Starting `flare run` (or
+  qualified on pre-exported SM120 cores via `tests/server/test_core_parameters.py`
+  and on SM121 (GB10) across `ignition export`, `tests/server/test_core_parameters.py`,
+  and live `flare run` serving with co-batched mixed-parameter `batch >= 2` waves
+  and prefix-cache isolation; SM103 is not yet qualified). Starting `flare run` (or
   `flare orbit run`) with repeatable `--core-parameter NAME=VALUE` replaces the
   default applied when a request omits `NAME` (and reported by
   `flare.core_parameters[].default`); explicit per-request values still win and
@@ -1498,8 +1550,10 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
 Enabled on single-clip text-outputting cores declaring
 `FrontendContract.transcription` alongside `ModelContract.audio_input` and an
 `AUDIO_ENCODE` graph (mutually exclusive with `AUDIO_PCM_F32` /
-`FrontendContract.speech` on the shared `audio_input`; distinct from multi-turn
-omni chat `input_audio`). Cores with non-empty `prompt_template` advertise
+`FrontendContract.speech` on the shared `audio_input`; chat-capable cores with a
+non-empty `prompt_template` and a `Prefill` `AudioFeatureSlot` binding also
+accept single-clip WAV `input_audio` / `audio_url` parts on user turns in
+`/v1/chat/completions` and `/v1/responses`). Cores with non-empty `prompt_template` advertise
 `"/v1/audio/transcriptions"` in `model_info.supported_endpoints`,
 `"audio_transcription"` in Ollama `capabilities`, and `"audio-transcriptions"`
 in mDNS `protocols`; cores with non-empty `translation_prompt_template`
