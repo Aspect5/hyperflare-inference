@@ -928,7 +928,9 @@ allocated at load time. Changing either capacity can change how often a graph
 waits on transfers. Rank and channel order must match exactly, and each capacity
 must be within 5% of the larger value, because automatic pool sizing follows
 free memory at load. An absent pool matches only an absent pool. Helios restores
-matching records as stale priors and starts cold on a mismatch.
+matching records as stale priors and starts cold on a mismatch. After a restore,
+later saves keep the capacities recorded at the cold start, so successive small
+changes cannot move the accepted range.
 `--no-scheduler-cost-cache` disables both reads and writes.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by

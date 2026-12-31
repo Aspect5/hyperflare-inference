@@ -175,7 +175,7 @@ impl Cache {
         })
     }
 
-    fn read_records(&self) -> CacheResult<Option<Vec<RetainedGraphCost>>> {
+    fn read_matching(&self) -> CacheResult<Option<Stored>> {
         let file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -197,14 +197,21 @@ impl Cache {
         {
             return Ok(None);
         }
-        Ok(Some(stored.costs))
+        Ok(Some(stored))
     }
 
-    pub(super) fn load(&self, scheduler: &mut RequestScheduler) -> CacheResult<usize> {
-        match self.read_records()? {
-            Some(costs) => Ok(scheduler.restore_graph_costs(&costs)?),
-            None => Ok(0),
+    pub(super) fn load(&mut self, scheduler: &mut RequestScheduler) -> CacheResult<usize> {
+        let Some(stored) = self.read_matching()? else {
+            return Ok(0);
+        };
+        let restored = scheduler.restore_graph_costs(&stored.costs)?;
+        if restored > 0 {
+            // A save writes every retained timing, including those not measured
+            // again. Keeping the capacities of the cold start stops successive
+            // changes within the tolerance from adding up.
+            self.transfer_pools = stored.transfer_pools;
         }
+        Ok(restored)
     }
 
     fn write_records(&self, costs: &[RetainedGraphCost]) -> CacheResult<usize> {
@@ -264,6 +271,12 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Cache {
+        fn read_records(&self) -> CacheResult<Option<Vec<RetainedGraphCost>>> {
+            Ok(self.read_matching()?.map(|stored| stored.costs))
+        }
+    }
 
     struct Directory(PathBuf);
     impl Drop for Directory {
@@ -462,6 +475,51 @@ mod tests {
         cache.transfer_pools = pools(20 * GIB, GRANULE);
         assert_eq!(cache.read_records().unwrap(), None);
         assert!(similar_capacity(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn successive_pool_changes_within_tolerance_do_not_accumulate() {
+        const GIB: u64 = 1 << 30;
+        let (_directory, mut cache) = fixture();
+        let pools = |host_bytes| {
+            vec![TransferPoolScope {
+                rank: 0,
+                channel: "weights".to_owned(),
+                device_bytes: 20 * GIB,
+                host_bytes,
+            }]
+        };
+        let cold = || {
+            let mut scheduler = crate::scheduler::tests::scheduler(2, 4, 40);
+            scheduler
+                .graph_durations(&crate::scheduler::tests::duration_graphs(2))
+                .unwrap();
+            scheduler
+        };
+        cache.transfer_pools = pools(40 * GIB);
+        let measured = cache
+            .save(&crate::scheduler::tests::scheduler(2, 4, 40))
+            .unwrap();
+        assert!(measured > 0);
+
+        // Each start restores the timings, serves nothing and saves on shutdown.
+        for host in [41 * GIB, 42 * GIB, 39 * GIB, 38 * GIB, 42 * GIB] {
+            cache.transfer_pools = pools(host);
+            let mut scheduler = cold();
+            assert_eq!(cache.load(&mut scheduler).unwrap(), measured, "host {host}");
+            assert_eq!(cache.save(&scheduler).unwrap(), measured);
+        }
+
+        // Within 5% of the previous start, but not of the measured capacity.
+        cache.transfer_pools = pools(44 * GIB);
+        assert_eq!(cache.load(&mut cold()).unwrap(), 0);
+
+        // A cold start records its own capacity.
+        cache
+            .save(&crate::scheduler::tests::scheduler(2, 4, 40))
+            .unwrap();
+        cache.transfer_pools = pools(46 * GIB);
+        assert_eq!(cache.load(&mut cold()).unwrap(), measured);
     }
 
     #[test]

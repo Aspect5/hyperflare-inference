@@ -2594,7 +2594,7 @@ impl ModelRuntime {
                         &worker_config,
                         executor.manifest(),
                     ) {
-                        Ok(cache) => {
+                        Ok(mut cache) => {
                             let restored = match cache.load(&mut scheduler) {
                                 Ok(n) => n,
                                 Err(error) => {
