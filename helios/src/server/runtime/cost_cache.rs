@@ -63,7 +63,10 @@ struct Stored {
 pub(super) struct Cache {
     path: PathBuf,
     scope: Scope,
+    /// Capacities of this server, compared with a stored record.
     transfer_pools: Vec<TransferPoolScope>,
+    /// Capacities of the cold start behind the restored timings, if any.
+    restored_pools: Option<Vec<TransferPoolScope>>,
 }
 
 fn similar_capacity(stored: u64, loaded: u64) -> bool {
@@ -172,6 +175,7 @@ impl Cache {
             path,
             scope,
             transfer_pools: location.transfer_pools,
+            restored_pools: None,
         })
     }
 
@@ -209,7 +213,7 @@ impl Cache {
             // A save writes every retained timing, including those not measured
             // again. Keeping the capacities of the cold start stops successive
             // changes within the tolerance from adding up.
-            self.transfer_pools = stored.transfer_pools;
+            self.restored_pools = Some(stored.transfer_pools);
         }
         Ok(restored)
     }
@@ -225,7 +229,7 @@ impl Cache {
         let bytes = serde_json::to_vec(&serde_json::json!({
             "schema": SCHEMA,
             "scope": &self.scope,
-            "transfer_pools": &self.transfer_pools,
+            "transfer_pools": self.restored_pools.as_ref().unwrap_or(&self.transfer_pools),
             "costs": costs,
         }))?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -310,6 +314,7 @@ mod tests {
                 graphs: vec!["Decode:1".into()],
             },
             transfer_pools: Vec::new(),
+            restored_pools: None,
         };
         (directory, cache)
     }
@@ -505,6 +510,7 @@ mod tests {
         // Each start restores the timings, serves nothing and saves on shutdown.
         for host in [41 * GIB, 42 * GIB, 39 * GIB, 38 * GIB, 42 * GIB] {
             cache.transfer_pools = pools(host);
+            cache.restored_pools = None;
             let mut scheduler = cold();
             assert_eq!(cache.load(&mut scheduler).unwrap(), measured, "host {host}");
             assert_eq!(cache.save(&scheduler).unwrap(), measured);
@@ -512,6 +518,7 @@ mod tests {
 
         // Within 5% of the previous start, but not of the measured capacity.
         cache.transfer_pools = pools(44 * GIB);
+        cache.restored_pools = None;
         assert_eq!(cache.load(&mut cold()).unwrap(), 0);
 
         // A cold start records its own capacity.
@@ -520,6 +527,22 @@ mod tests {
             .unwrap();
         cache.transfer_pools = pools(46 * GIB);
         assert_eq!(cache.load(&mut cold()).unwrap(), measured);
+
+        // Another load still compares records with this server's 46 GiB, not
+        // with the restored 44 GiB: 48 GiB matches and 42 GiB does not.
+        for (host, restored) in [(48 * GIB, measured), (42 * GIB, 0)] {
+            let other = Cache {
+                path: cache.path.clone(),
+                scope: serde_json::from_value(serde_json::to_value(&cache.scope).unwrap())
+                    .unwrap(),
+                transfer_pools: pools(host),
+                restored_pools: None,
+            };
+            other
+                .save(&crate::scheduler::tests::scheduler(2, 4, 40))
+                .unwrap();
+            assert_eq!(cache.load(&mut cold()).unwrap(), restored, "host {host}");
+        }
     }
 
     #[test]
