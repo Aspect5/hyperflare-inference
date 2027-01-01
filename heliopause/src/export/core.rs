@@ -1202,6 +1202,29 @@ type ExtentSource = (
     helios_core::core::export::PayloadSource,
 );
 
+/// Check the names that rank assembly turns into payload paths, before any source is read.
+/// Initializers that repeat a source reuse its first payload, so their names are not used.
+fn validate_extent_names(rank: &RankOutput) -> Result<()> {
+    for extent in &rank.external_extents {
+        safe_group(&extent.channel)?;
+        for name in extent.segment_names.iter().take(extent.segments.len()) {
+            if !name.is_empty() {
+                safe_relative_stem(name)?;
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for init in &rank.strided_initializers {
+        if seen.insert(&init.source_path)
+            && let Some(name) = init.payload_name.as_deref()
+            && !name.is_empty()
+        {
+            safe_relative_stem(name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Pin each whole-file source once. Only the byte scans run concurrently.
 /// Acquire leases and install atom blobs in first-use order after the workers join.
 fn resolve_extent_files(
@@ -2772,6 +2795,7 @@ fn rank_plan_with_atoms(
             attributes: function.attributes.clone(),
         })
         .collect();
+    validate_extent_names(rank)?;
     let extents = resolve_extent_files(rank, cache, leases)?;
     let resolve_extent_file = |path: &Path| -> Result<_> {
         let (id, source) = extents
@@ -8095,6 +8119,65 @@ mod payload_export_tests {
             std::io::ErrorKind::NotADirectory
         );
         assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_extent_names_are_rejected_before_any_source_is_opened() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("missing");
+        let extent = |channel: &str, segment_name: &str| super::super::ExternalExtentInput {
+            channel: channel.into(),
+            directory: missing.clone(),
+            segments: vec![missing.clone()],
+            segment_names: vec![segment_name.into()],
+        };
+        let strided = |payload_name: &str| super::super::ResolvedStridedInitializer {
+            source_path: missing.clone(),
+            source_offset: 0,
+            record_stride: 16,
+            record_count: 1,
+            fields: vec![],
+            payload_name: Some(payload_name.into()),
+        };
+        let plan = |rank: &RankOutput| {
+            rank_plan(
+                rank,
+                0,
+                1,
+                &[],
+                root.path(),
+                "gb202-tp1-pool",
+                None,
+                &mut LeaseMap::new(),
+            )
+            .err()
+            .unwrap()
+        };
+        let base = || {
+            let mut rank = staged_rank(root.path());
+            rank.external_extents.push(extent("experts", ""));
+            rank
+        };
+
+        let mut channel = base();
+        channel.external_extents.push(extent("../experts", ""));
+        let mut segment = base();
+        segment.external_extents.push(extent("shared", "../segment"));
+        let mut initializer = base();
+        initializer.strided_initializers.push(strided("../weights"));
+        for rank in [&channel, &segment, &initializer] {
+            let error = plan(rank).to_string();
+            assert!(error.contains("unsafe"), "{error}");
+        }
+
+        // The name of a repeated source is not used, so the missing file is reported.
+        let mut repeated = base();
+        repeated.strided_initializers.extend([strided("weights"), strided("../weights")]);
+        assert_eq!(
+            plan(&repeated).downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
         Ok(())
     }
 

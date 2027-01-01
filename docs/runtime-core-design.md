@@ -204,8 +204,9 @@ overlapped I/O. Unaligned ranges use aligned scratch reads.
 
 Publication verifies source bytes and cached objects before reuse. Each rank
 pins one file per distinct native path string used by external extent
-directories, segments and strided initializers. Each spelling must open
-successfully. Up to eight workers hash those files, starting with the
+directories, segments and strided initializers. Channel and payload
+names are checked before any of these files is opened, and each spelling must
+open successfully. Up to eight workers hash those files, starting with the
 largest, and share the read-ahead digest pool described below: files of at
 least 32 MiB use up to 64 MiB of buffers each, so one rank's scan holds at most
 512 MiB. Ranks are assembled one at a time. A failed read stops workers from
